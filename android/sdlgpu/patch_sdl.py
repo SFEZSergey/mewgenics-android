@@ -21,6 +21,10 @@ for fn, call in (('VULKAN_DownloadFromTexture', 'vkCmdCopyImageToBuffer'), ('VUL
     count += 1
 
 safe_funcs = '''
+static VkPipelineCache aps5VkPipelineCache = VK_NULL_HANDLE;
+static PFN_vkCreatePipelineCache aps5VkCreatePipelineCache = NULL;
+static PFN_vkGetPipelineCacheData aps5VkGetPipelineCacheData = NULL;
+
 static VkResult SafeGetPhysicalDeviceSurfaceFormatsKHR(
     VkPhysicalDevice physicalDevice,
     VkSurfaceKHR surface,
@@ -117,11 +121,14 @@ feat_new = '''    {
                 deviceFeatures.drawIndirectFirstInstance, deviceFeatures.sampleRateShading,
                 deviceFeatures.samplerAnisotropy);
 
-        // Mali-G720's first-frame GPU fault can be caused by an out-of-range shader buffer/image
-        // access. Enable Vulkan robustness on Mali when supported; APS5_SDLGPU_ROBUST=0 opts out,
-        // while =1 enables the same diagnostic mode on other devices.
+        // Mali-G720 / Immortalis first-frame GPU faults can be caused by out-of-range shader
+        // accesses. Keep Vulkan robustness enabled by default only on those GPUs (Mali-G610
+        // compiles and runs shaders significantly faster without it); APS5_SDLGPU_ROBUST=0/1
+        // overrides the default on any device.
         const char *robustEnv = getenv("APS5_SDLGPU_ROBUST");
-        const bool robustRequested = robustEnv ? strcmp(robustEnv, "0") != 0 : (strstr(devProps.deviceName, "Mali") != NULL);
+        const bool defaultRobust = (strstr(devProps.deviceName, "Mali-G720") != NULL) ||
+                                   (strstr(devProps.deviceName, "Immortalis") != NULL);
+        const bool robustRequested = robustEnv ? strcmp(robustEnv, "0") != 0 : defaultRobust;
         VkBool32 robustBufferEnabled = VK_FALSE;
         VkBool32 robustImageEnabled = VK_FALSE;
         if (robustRequested) {
@@ -189,8 +196,114 @@ assert queue_old in s, "Could not find queueFamilyIndex return check"
 s = s.replace(queue_old, queue_new, 1)
 
 # The SDL_GPU bridge uses this query to choose a CPU-decoded upload format when a Vulkan driver
-# cannot sample the compressed format supplied by the title.
+# cannot sample the compressed format supplied by the title, plus a persistent VkPipelineCache
+# to prevent Mali's shader compiler from recompiling pipelines on every hit/restart.
 format_query = '''
+__attribute__((visibility("default"))) void Aps5SdlGpu_InitVulkanPipelineCache(
+    SDL_GPURenderer *driverData,
+    const char *dir)
+{
+    const char *env = getenv("APS5_SDLGPU_VK_PCACHE");
+    if (env && strcmp(env, "0") == 0) {
+        return;
+    }
+    VulkanRenderer *renderer = (VulkanRenderer *)driverData;
+    if (!renderer || !renderer->logicalDevice || aps5VkPipelineCache != VK_NULL_HANDLE) {
+        return;
+    }
+    PFN_vkGetInstanceProcAddr gipa = (PFN_vkGetInstanceProcAddr)SDL_Vulkan_GetVkGetInstanceProcAddr();
+    PFN_vkGetDeviceProcAddr gdpa = (gipa && renderer->instance)
+        ? (PFN_vkGetDeviceProcAddr)gipa(renderer->instance, "vkGetDeviceProcAddr")
+        : NULL;
+    if (gdpa) {
+        aps5VkCreatePipelineCache = (PFN_vkCreatePipelineCache)gdpa(renderer->logicalDevice, "vkCreatePipelineCache");
+        aps5VkGetPipelineCacheData = (PFN_vkGetPipelineCacheData)gdpa(renderer->logicalDevice, "vkGetPipelineCacheData");
+    }
+    if (!aps5VkCreatePipelineCache && gipa && renderer->instance) {
+        aps5VkCreatePipelineCache = (PFN_vkCreatePipelineCache)gipa(renderer->instance, "vkCreatePipelineCache");
+    }
+    if (!aps5VkGetPipelineCacheData && gipa && renderer->instance) {
+        aps5VkGetPipelineCacheData = (PFN_vkGetPipelineCacheData)gipa(renderer->instance, "vkGetPipelineCacheData");
+    }
+    if (!aps5VkCreatePipelineCache) {
+        fprintf(stderr, "[sdlgpu] vkCreatePipelineCache unavailable\\n");
+        return;
+    }
+
+    void *initialData = NULL;
+    size_t initialSize = 0;
+    char path[640] = "";
+    if (dir && *dir) {
+        snprintf(path, sizeof(path), "%s/vk_pipeline.cache", dir);
+        FILE *f = fopen(path, "rb");
+        if (f) {
+            if (fseek(f, 0, SEEK_END) == 0) {
+                long n = ftell(f);
+                if (n > 0 && n < 64L * 1024L * 1024L && fseek(f, 0, SEEK_SET) == 0) {
+                    initialData = SDL_malloc((size_t)n);
+                    if (initialData && fread(initialData, 1, (size_t)n, f) == (size_t)n) {
+                        initialSize = (size_t)n;
+                    } else {
+                        SDL_free(initialData);
+                        initialData = NULL;
+                    }
+                }
+            }
+            fclose(f);
+        }
+    }
+
+    VkPipelineCacheCreateInfo cacheInfo = { VK_STRUCTURE_TYPE_PIPELINE_CACHE_CREATE_INFO };
+    cacheInfo.initialDataSize = initialSize;
+    cacheInfo.pInitialData = initialData;
+    VkResult res = aps5VkCreatePipelineCache(renderer->logicalDevice, &cacheInfo, NULL, &aps5VkPipelineCache);
+    if (res != VK_SUCCESS && initialSize > 0) {
+        cacheInfo.initialDataSize = 0;
+        cacheInfo.pInitialData = NULL;
+        res = aps5VkCreatePipelineCache(renderer->logicalDevice, &cacheInfo, NULL, &aps5VkPipelineCache);
+        initialSize = 0;
+    }
+    SDL_free(initialData);
+    fprintf(stderr, "[sdlgpu] VkPipelineCache %s (loaded %zu bytes from %s, res=%d)\\n",
+            aps5VkPipelineCache != VK_NULL_HANDLE ? "ready" : "FAILED",
+            initialSize, path[0] ? path : "(memory)", (int)res);
+}
+
+__attribute__((visibility("default"))) void Aps5SdlGpu_SaveVulkanPipelineCache(
+    SDL_GPURenderer *driverData,
+    const char *dir)
+{
+    VulkanRenderer *renderer = (VulkanRenderer *)driverData;
+    if (!renderer || !renderer->logicalDevice || aps5VkPipelineCache == VK_NULL_HANDLE ||
+        !aps5VkGetPipelineCacheData || !dir || !*dir) {
+        return;
+    }
+    size_t dataSize = 0;
+    if (aps5VkGetPipelineCacheData(renderer->logicalDevice, aps5VkPipelineCache, &dataSize, NULL) != VK_SUCCESS ||
+        dataSize == 0 || dataSize >= 64u * 1024u * 1024u) {
+        return;
+    }
+    void *data = SDL_malloc(dataSize);
+    if (!data) {
+        return;
+    }
+    if (aps5VkGetPipelineCacheData(renderer->logicalDevice, aps5VkPipelineCache, &dataSize, data) == VK_SUCCESS &&
+        dataSize > 0) {
+        char path[640], tmp[656];
+        snprintf(path, sizeof(path), "%s/vk_pipeline.cache", dir);
+        snprintf(tmp, sizeof(tmp), "%s/vk_pipeline.cache.tmp", dir);
+        FILE *f = fopen(tmp, "wb");
+        if (f) {
+            const bool ok = fwrite(data, 1, dataSize, f) == dataSize;
+            fclose(f);
+            if (ok && rename(tmp, path) == 0) {
+                fprintf(stderr, "[sdlgpu] VkPipelineCache saved (%zu bytes -> %s)\\n", dataSize, path);
+            }
+        }
+    }
+    SDL_free(data);
+}
+
 __attribute__((visibility("default"))) bool Aps5SdlGpu_VulkanSupportsTextureFormat(
     SDL_GPURenderer *driverData,
     SDL_GPUTextureFormat format)
@@ -212,5 +325,17 @@ anchor = 'static SDL_GPUTexture *VULKAN_CreateTexture('
 assert anchor in s, "Could not find VULKAN_CreateTexture anchor"
 s = s.replace(anchor, format_query + anchor, 1)
 
+s, n_gfx = re.subn(
+    r'(renderer->vkCreateGraphicsPipelines\s*\(\s*renderer->logicalDevice\s*,\s*)(?:VK_NULL_HANDLE|NULL|0)(\s*,)',
+    r'\1aps5VkPipelineCache\2',
+    s,
+)
+assert n_gfx >= 1, "Could not find vkCreateGraphicsPipelines call to attach VkPipelineCache"
+s, n_cmp = re.subn(
+    r'(renderer->vkCreateComputePipelines\s*\(\s*renderer->logicalDevice\s*,\s*)(?:VK_NULL_HANDLE|NULL|0)(\s*,)',
+    r'\1aps5VkPipelineCache\2',
+    s,
+)
+
 open(dst, 'w').write(s)
-print('patched', count)
+print('patched', count, 'gfx_pcache', n_gfx, 'cmp_pcache', n_cmp)

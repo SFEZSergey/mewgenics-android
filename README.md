@@ -1,7 +1,7 @@
 # Mewgenics-android
 
 An Android (ARM64) port of Mewgenics (PS5, PPSA37318) running on top of AnyPS5, box64, and Turnip.  
-Tested on Snapdragon 8 Elite (Adreno 830), reaching stable 60 FPS in combat.
+Tested on Snapdragon 8 Elite (Adreno 830, stable 60 FPS in combat) and Xiaomi Redmi K50 (Dimensity 8100 / Mali-G610 MC6, 50–60 FPS in normal gameplay & combat).
 
 > **Note:** Game assets and binaries are NOT included and will never be distributed here. Users must provide their own legitimately dumped game files.  
 > AnyPS5 is licensed under GPL-2.0-only; source code and applied patches are published alongside this port.
@@ -19,6 +19,13 @@ Tested on Snapdragon 8 Elite (Adreno 830), reaching stable 60 FPS in combat.
 * **Native ARM64 LZ4 decoder:** Box64 redirects the signature-checked Mewgenics block decoder to a bounds-checked ARM64 implementation while preserving the game's wrapper and allocation logic.
 * **Mali diagnostics:** Added optional Vulkan robust buffer/image access handling for Mali and a slow per-submit fence tracing mode for graphics diagnostics.
 * **ELF analysis tools:** Added a read-only app.elf inventory and profile-correlation script, with notes about address and profiling limits.
+
+### Mali GPU, Controls & UX Improvements (`mali` branch)
+* **SDL_GPU Pipeline & Shader Cache (`android/sdlgpu/backend.c`):** Caches up to 1024 graphics pipelines and 512 shaders by content hash + descriptor/state key, keeping them alive across `Release*` calls. Eliminates >211k redundant `vkCreateGraphicsPipelines` calls that caused Mali's CPU shader compiler (`cmpbe_v2_compile_multiple_shaders`) to drop combat/crowded scenes to 0.3–6 FPS. Also adds a NULL-texture guard in `L_Blit` to prevent exit `SIGSEGV`.
+* **Persistent `VkPipelineCache` & Scoped Mali Robustness (`android/sdlgpu/patch_sdl.py`):** Persists `<game>/sdlgpu/vk_pipeline.cache` across runs and restricts default `robustBufferAccess` to `Mali-G720` / `Immortalis` (with manual override in Settings), keeping `Mali-G610` fast.
+* **Anti-Slowmo Frame-Time Clamp (`MainActivity.java`):** Raises the accumulated frame-time reset threshold in `app.elf` from 8 frames (133 ms) to 32 frames (533 ms), preventing slow-motion on frame spikes while preserving exact 60 FPS behavior.
+* **In-Game Quick Menu, FPS Overlay & Controls (`GameActivity.java`, `TouchControlsView.java`):** Floating `≡` menu for toggling the live FPS counter, PS5 virtual pad (with stick/release fix), optional `Touchpad Mode` (hover without finger blocking), `L`/`R` mouse buttons, sensitivity, and opacity.
+* **Save Data & CI:** Added `.sav`/`.zip` Save Import/Export UI and `.github/workflows/build-apk.yml` for automated APK builds.
 
 ### Key Features in v0.1.7-beta:
 * **MediaTek & ARM Mali GPU Support:** Fixed startup crashes on MediaTek (Dimensity, MT6899, etc.) and ARM Mali GPUs (Mali-G720 / Immortalis). Relaxed strict desktop Vulkan feature requirements (`sampleRateShading`, `depthClamp`, `drawIndirectFirstInstance`, `shaderClipDistance`) and enabled compatibility with core Vulkan 1.1+ drivers without requiring optional extensions (`VK_KHR_maintenance1`).

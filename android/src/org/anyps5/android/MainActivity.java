@@ -35,6 +35,11 @@ public final class MainActivity extends Activity {
     private static final int PICK_DRIVER_PACKAGE = 11;
     private static final int SAVE_LOGS = 12;
     private static final int PICK_GAME_ZIP = 13;
+    private static final int PICK_SAVE_FILE = 14;
+    private static final int EXPORT_SAVE_FILE = 15;
+    private static final int EXPORT_SAVE_ZIP = 16;
+    private int pendingSaveSlot = 1;
+    private String pendingExportFileName;
     private Button driverButton, gameLanguageButton, uiLanguageButton;
     private TextView status, title, subtitle;
     private Button start;
@@ -54,9 +59,18 @@ public final class MainActivity extends Activity {
             attributes.layoutInDisplayCutoutMode = android.os.Build.VERSION.SDK_INT >= 30 ? android.view.WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_ALWAYS : android.view.WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES;
             getWindow().setAttributes(attributes);
         }
+        if (state != null) {
+            pendingSaveSlot = state.getInt("pending_save_slot", 1);
+            pendingExportFileName = state.getString("pending_export_file");
+        } else {
+            pendingSaveSlot = getPreferences(MODE_PRIVATE).getInt("pending_save_slot", 1);
+            pendingExportFileName = getPreferences(MODE_PRIVATE).getString("pending_export_file", null);
+        }
         hideSystemBars();
         migrateLibrary();
         ensureActiveGame();
+        initDefaultDiagnostics();
+        applyResolutionCanvas();
         // Хаб: слева иконка выбранной игры, справа её название, статус, «Играть», библиотека игр, настройки.
         final float dp = getResources().getDisplayMetrics().density;
         LinearLayout root = new LinearLayout(this);
@@ -212,6 +226,7 @@ public final class MainActivity extends Activity {
         settingsShown = shown;
         setContentView(shown ? settingsView : homeView);
         if (shown) refreshSettingButtons();
+        else { checkActiveGamePatchAsync(); showStatus(); }
     }
 
     @Override public void onBackPressed() {
@@ -222,6 +237,8 @@ public final class MainActivity extends Activity {
     @Override protected void onSaveInstanceState(Bundle out) {
         super.onSaveInstanceState(out);
         out.putBoolean("settings", settingsShown);
+        out.putInt("pending_save_slot", pendingSaveSlot);
+        if (pendingExportFileName != null) out.putString("pending_export_file", pendingExportFileName);
     }
 
     // Сообщение и на главном экране, и всплывающее (во вкладке настроек строки статуса нет).
@@ -249,10 +266,10 @@ public final class MainActivity extends Activity {
         section(list, t("Графика", "Graphics"));
         driverButton = new Button(this);
         driverButton.setOnClickListener(new View.OnClickListener() { @Override public void onClick(View v) { chooseDriver(); } });
-        row(list, t("Драйвер GPU", "GPU driver"), driverButton);
+        row(list, t("Драйвер GPU (Snapdragon: Turnip, Mali/другие: System)", "GPU driver (Snapdragon: Turnip, Mali/other: System)"), driverButton);
         CheckBox turboBox = option("", launcherSetting("APS5_GPU_TURBO"));
         turboBox.setOnCheckedChangeListener(new CompoundButton.OnCheckedChangeListener() { @Override public void onCheckedChanged(CompoundButton b, boolean on) { setLauncherSetting("APS5_GPU_TURBO", on); } });
-        row(list, t("Турбо GPU (держит частоты GPU высокими; больше нагрев)", "GPU turbo (keeps GPU clocks high; more heat)"), turboBox);
+        row(list, t("Турбо GPU (только Snapdragon/Turnip; больше нагрев)", "GPU turbo (Snapdragon/Turnip only; more heat)"), turboBox);
         // Лимит кадров против нагрева: 60 (без лимита) → 45 → 30.
         final Button fps = new Button(this);
         final String[] limits = {"60", "45", "30"};
@@ -265,17 +282,33 @@ public final class MainActivity extends Activity {
             fps.setText(limits[next] + " FPS");
         }});
         row(list, t("Лимит кадров (45 — меньше нагрев)", "Frame limit (45 = less heat)"), fps);
-        // Разрешение вывода: авто — пропорции экрана, не выше кадра игры (1080p); экран — полное разрешение панели; 720p.
+        CheckBox showFpsBox = option("", getPreferences(MODE_PRIVATE).getBoolean("show_fps", false));
+        showFpsBox.setOnCheckedChangeListener(new CompoundButton.OnCheckedChangeListener() { @Override public void onCheckedChanged(CompoundButton b, boolean on) {
+            getPreferences(MODE_PRIVATE).edit().putBoolean("show_fps", on).apply();
+        }});
+        row(list, t("Показывать FPS в игре", "Show FPS counter in game"), showFpsBox);
+        // Разрешение вывода: авто — пропорции экрана, не выше кадра игры (1080p); экран — полное разрешение панели; 720p; 540p.
         final Button resolution = new Button(this);
-        final String[] resolutions = {"auto", "native", "720"};
+        final String[] resolutions = {"auto", "native", "720", "540"};
         resolution.setText(resolutionLabel(launcherValue("APS5_OUTPUT_RES")));
         resolution.setOnClickListener(new View.OnClickListener() { @Override public void onClick(View v) {
             String current = launcherValue("APS5_OUTPUT_RES"); if (current == null) current = "auto";
             int next = 0; for (int i = 0; i < resolutions.length; i++) if (resolutions[i].equals(current)) next = (i + 1) % resolutions.length;
             setLauncherValue("APS5_OUTPUT_RES", next == 0 ? null : resolutions[next]);
+            applyResolutionCanvas();
             resolution.setText(resolutionLabel(launcherValue("APS5_OUTPUT_RES")));
         }});
-        row(list, t("Разрешение", "Resolution"), resolution);
+        row(list, t("Разрешение вывода (внутри игры всегда 1080p)", "Resolution (output display only; internal stays 1080p)"), resolution);
+        CheckBox maliRobustBox = option("", "1".equals(launcherValue("APS5_SDLGPU_ROBUST")));
+        maliRobustBox.setOnCheckedChangeListener(new CompoundButton.OnCheckedChangeListener() { @Override public void onCheckedChanged(CompoundButton b, boolean on) {
+            setLauncherValue("APS5_SDLGPU_ROBUST", on ? "1" : null);
+        }});
+        row(list, t("Включить robustBufferAccess на Mali (обход вылетов)", "Enable Mali robustBufferAccess (crash workaround)"), maliRobustBox);
+        CheckBox keepDontCareBox = option("", launcherSetting("APS5_SDLGPU_KEEP_DONT_CARE"));
+        keepDontCareBox.setOnCheckedChangeListener(new CompoundButton.OnCheckedChangeListener() { @Override public void onCheckedChanged(CompoundButton b, boolean on) {
+            setLauncherSetting("APS5_SDLGPU_KEEP_DONT_CARE", on);
+        }});
+        row(list, t("[Debug] Сохранять DONT_CARE проходы (эксперимент для Mali)", "Keep DONT_CARE render ops (Debug / experimental)"), keepDontCareBox);
         // Вписывание кадра 16:9 в экран: с полосами → заполнить (обрезка краёв) → растянуть.
         final Button scale = new Button(this);
         final String[] scales = {"fit", "fill", "stretch"};
@@ -297,6 +330,15 @@ public final class MainActivity extends Activity {
         mouseBox.setOnCheckedChangeListener(new CompoundButton.OnCheckedChangeListener() { @Override public void onCheckedChanged(CompoundButton b, boolean on) { touch.edit().putBoolean("mouse", on).apply(); } });
         row(list, t("Касания — мышь (как тачпад): ведите пальцем мимо кнопок, тап — клик, двумя пальцами — правый клик, удержание и ведение — перетаскивание",
             "Touch as a mouse (like a touchpad): slide a finger away from the buttons, tap to click, two-finger tap to right-click, hold and slide to drag"), mouseBox);
+        CheckBox touchpadModeBox = option("", touch.getBoolean("touchpad_mode", false));
+        touchpadModeBox.setOnCheckedChangeListener(new CompoundButton.OnCheckedChangeListener() { @Override public void onCheckedChanged(CompoundButton b, boolean on) { touch.edit().putBoolean("touchpad_mode", on).apply(); } });
+        row(list, t("Режим тачпада (наведение без закрытия экрана пальцем)", "Touchpad mode (hover without blocking view)"), touchpadModeBox);
+        CheckBox mouseBtnsBox = option("", touch.getBoolean("mouse_buttons", false));
+        mouseBtnsBox.setOnCheckedChangeListener(new CompoundButton.OnCheckedChangeListener() { @Override public void onCheckedChanged(CompoundButton b, boolean on) { touch.edit().putBoolean("mouse_buttons", on).apply(); } });
+        row(list, t("Кнопки мыши (L, R)", "Mouse Click buttons (L, R)"), mouseBtnsBox);
+        CheckBox disableTouchWithPadBox = option("", touch.getBoolean("disable_touch_with_pad", true));
+        disableTouchWithPadBox.setOnCheckedChangeListener(new CompoundButton.OnCheckedChangeListener() { @Override public void onCheckedChanged(CompoundButton b, boolean on) { touch.edit().putBoolean("disable_touch_with_pad", on).apply(); } });
+        row(list, t("Отключать касания экрана при включённом контроллере PS5", "Disable screen touch when PS5 Controller is ON"), disableTouchWithPadBox);
         Button editLayout = new Button(this); editLayout.setText(t("Изменить…", "Edit…"));
         editLayout.setOnClickListener(new View.OnClickListener() { @Override public void onClick(View v) { startActivity(new Intent(MainActivity.this, TouchLayoutActivity.class)); } });
         row(list, t("Раскладка: положение, размер, кнопки, правый стик", "Layout: position, size, buttons, right stick"), editLayout);
@@ -308,6 +350,31 @@ public final class MainActivity extends Activity {
         uiLanguageButton = new Button(this);
         uiLanguageButton.setOnClickListener(new View.OnClickListener() { @Override public void onClick(View v) { chooseUiLanguage(); } });
         row(list, t("Язык лаунчера", "Launcher language"), uiLanguageButton);
+
+        section(list, t("Сохранения", "Save Data"));
+        Button importSave = new Button(this); importSave.setText(t("Импорт (.sav)…", "Import (.sav)…"));
+        importSave.setOnClickListener(new View.OnClickListener() { @Override public void onClick(View v) { chooseImportSaveSlot(); } });
+        row(list, t("Импорт сохранения ПК/PS5 (campaign01–03.sav)", "Import PC/PS5 save (campaign01–03.sav)"), importSave);
+        Button exportSave = new Button(this); exportSave.setText(t("Экспорт…", "Export…"));
+        exportSave.setOnClickListener(new View.OnClickListener() { @Override public void onClick(View v) { chooseExportSave(); } });
+        row(list, t("Экспорт сохранений (.sav / .zip)", "Export saves (.sav / .zip)"), exportSave);
+
+        section(list, t("Отладка (только для диагностики)", "Diagnostics (Debug only)"));
+        CheckBox affinityBox = option("", launcherSetting("APS5_CPU_AFFINITY"));
+        affinityBox.setOnCheckedChangeListener(new CompoundButton.OnCheckedChangeListener() { @Override public void onCheckedChanged(CompoundButton b, boolean on) {
+            setLauncherSetting("APS5_CPU_AFFINITY", on);
+        }});
+        row(list, t("[Debug] Привязка потоков app.elf к CPU 4-7", "Pin app.elf threads to big cores (Debug only)"), affinityBox);
+        CheckBox sampleBox = option("", launcherValue("APS5_SAMPLE") != null && !"0".equals(launcherValue("APS5_SAMPLE")));
+        sampleBox.setOnCheckedChangeListener(new CompoundButton.OnCheckedChangeListener() { @Override public void onCheckedChanged(CompoundButton b, boolean on) {
+            setLauncherValue("APS5_SAMPLE", on ? "all" : null);
+        }});
+        row(list, t("[Debug] Профайлер CPU (sample.log / sample-total.txt)", "CPU hotspot profiler (Debug only — turn off when playing)"), sampleBox);
+        CheckBox countsBox = option("", launcherSetting("APS5_SDLGPU_COUNTS"));
+        countsBox.setOnCheckedChangeListener(new CompoundButton.OnCheckedChangeListener() { @Override public void onCheckedChanged(CompoundButton b, boolean on) {
+            setLauncherSetting("APS5_SDLGPU_COUNTS", on);
+        }});
+        row(list, t("[Debug] Счётчики вызовов SDL_GPU каждые 5с в box64.log", "SDL_GPU call counters in box64.log (Debug only)"), countsBox);
 
         section(list, t("Система", "System"));
         // Игра занимает много памяти, и система выгружает фоновые приложения; Dolby Atmos при этом
@@ -327,7 +394,7 @@ public final class MainActivity extends Activity {
         row(list, t("Сообщить об ошибке", "Report a problem"), report);
         String version = "";
         try { version = getPackageManager().getPackageInfo(getPackageName(), 0).versionName; } catch (Exception ignored) {}
-        TextView about = new TextView(this); about.setText("Mewgenics " + version + " · AnyPS5 + box64 + Turnip"); about.setTextColor(0xffa494b8); about.setTextSize(12);
+        TextView about = new TextView(this); about.setText("Mewgenics " + version + " · AnyPS5 + box64 + Vulkan"); about.setTextColor(0xffa494b8); about.setTextSize(12);
         about.setPadding(0, (int)(16*dp), 0, 0);
         list.addView(about);
         return scroll;
@@ -513,8 +580,8 @@ public final class MainActivity extends Activity {
     private void chooseDriver() {
         final java.util.List<DriverPackage> drivers = installedDrivers();
         final java.util.List<String> labels = new java.util.ArrayList<>();
-        labels.add(t("Turnip (встроенный)", "Turnip (built-in)"));
-        labels.add(t("Системный драйвер телефона", "Phone's system driver"));
+        labels.add(t("Turnip (встроенный — только Snapdragon)", "Turnip (built-in — Snapdragon only)"));
+        labels.add(t("Системный драйвер (Mali / Exynos / не Snapdragon)", "Phone's system driver (Mali / Exynos / non-Snapdragon)"));
         for (DriverPackage driver : drivers) labels.add(driver.name);
         labels.add(t("+ Добавить драйвер (.zip)", "+ Add a driver (.zip)"));
         if (!drivers.isEmpty()) labels.add(t("Удалить драйвер…", "Remove a driver…"));
@@ -598,6 +665,7 @@ public final class MainActivity extends Activity {
         driverButton.setText(driverLabel());
         gameLanguageButton.setText(gameLanguageSetting().equals("auto") ? t("Как в системе", "System") + " (" + gameLanguageName(gameLanguageCode()) + ")" : gameLanguageName(gameLanguageCode()));
         uiLanguageButton.setText(uiLanguage().equals("system") ? t("Системный", "System") : uiLanguage().equals("ru") ? "Русский" : "English");
+        refreshGameDisplay();
     }
 
     private void styleButton(Button button, int color, int textSize) {
@@ -657,7 +725,7 @@ public final class MainActivity extends Activity {
         String gameName = readTitleName(game);
         String actId = activeId();
         if (title != null) title.setText(gameName != null ? gameName : (actId != null ? actId : "Mewgenics"));
-        if (subtitle != null) subtitle.setText((actId != null ? actId + " · " : "") + t("PS5 · AnyPS5 + box64 + Turnip", "PS5 · AnyPS5 + box64 + Turnip"));
+        if (subtitle != null) subtitle.setText((actId != null ? actId + " · " : "") + "PS5 · AnyPS5 + box64 · " + driverLabel());
         if (icon != null) {
             android.graphics.Bitmap gameIcon = null;
             for (String path : new String[] {"sce_sys/icon0.png", "app0/sce_sys/icon0.png"}) {
@@ -983,11 +1051,45 @@ public final class MainActivity extends Activity {
             importZipArchive(uri);
             return;
         }
+        if (request == PICK_SAVE_FILE && result == RESULT_OK && data != null && data.getData() != null) {
+            importSaveFile(data.getData(), pendingSaveSlot);
+            return;
+        }
+        if (request == EXPORT_SAVE_FILE && result == RESULT_OK && data != null && data.getData() != null) {
+            exportSingleSaveFile(data.getData(), pendingExportFileName);
+            return;
+        }
+        if (request == EXPORT_SAVE_ZIP && result == RESULT_OK && data != null && data.getData() != null) {
+            exportSaveStorageZip(data.getData());
+            return;
+        }
+    }
+
+    private void initDefaultDiagnostics() {
+        final android.content.SharedPreferences prefs = getPreferences(MODE_PRIVATE);
+        if (!prefs.getBoolean("k50_diag_reset_v4", false)) {
+            setLauncherValue("APS5_CPU_AFFINITY", null);
+            setLauncherValue("APS5_SAMPLE", null);
+            setLauncherValue("APS5_SDLGPU_COUNTS", null);
+            setLauncherValue("APS5_SDLGPU_ROBUST", null);
+            prefs.edit().putBoolean("k50_diag_reset_v4", true).apply();
+        }
+    }
+
+    private String desiredResProfile() {
+        return "1080";
+    }
+
+    private void applyResolutionCanvas() {
+        // Keep app.elf + SDL_GPU canvas at 1920x1080 so touch/mouse coordinates stay aligned;
+        // APS5_OUTPUT_RES scales the physical Android swapchain via hostwin.c.
+        setLauncherValue("APS5_SDLGPU_CANVAS", null);
     }
 
     private String resolutionLabel(String value) {
         if ("native".equals(value)) return t("Экран ", "Screen ") + displaySize(0);
         if ("720".equals(value)) return "720p " + displaySize(720);
+        if ("540".equals(value)) return "540p " + displaySize(540);
         return t("Авто ", "Auto ") + displaySize(1080);
     }
 
@@ -1029,7 +1131,7 @@ public final class MainActivity extends Activity {
             String message;
             try (OutputStream raw = getContentResolver().openOutputStream(target); java.util.zip.ZipOutputStream zip = new java.util.zip.ZipOutputStream(raw)) {
                 File game = new File(getFilesDir(), "game");
-                for (String name : new String[] {"box64.log", "relinker.log", "relinker-modules.log", "relinker.log.to-intel", "launcher.env", "env.txt"}) {
+                for (String name : new String[] {"box64.log", "sample.log", "sample-total.txt", "watch.log", "relinker.log", "relinker-modules.log", "relinker.log.to-intel", "launcher.env", "env.txt"}) {
                     File file = new File(game, name);
                     if (file.isFile()) { zip.putNextEntry(new ZipEntry(name)); Files.copy(file.toPath(), zip); zip.closeEntry(); }
                 }
@@ -1060,6 +1162,320 @@ public final class MainActivity extends Activity {
         } }).start();
     }
 
+    private File resolveSaveGameDir() {
+        File game = activeGame();
+        if (game.isDirectory() && (new File(game, "app.elf").isFile() || new File(game, "eboot.bin").isFile() || new File(game, "_sd").isDirectory())) {
+            return game;
+        }
+        File defaultGame = new File(gamesDir(), "PPSA37318");
+        if (defaultGame.isDirectory()) return defaultGame;
+        java.util.List<File> all = games();
+        return all.isEmpty() ? null : all.get(0);
+    }
+
+    private static File saveStorageDir(File gameDir) {
+        return new File(new File(gameDir, "_sd"), "SDLStorage");
+    }
+
+    private static File savesDir(File gameDir) {
+        return new File(saveStorageDir(gameDir), "saves");
+    }
+
+    private static String saveSlotFileName(int slot) {
+        return String.format(Locale.US, "campaign%02d.sav", slot);
+    }
+
+    private void showSaveResultDialog(final String heading, final String message) {
+        notice(message);
+        if (isFinishing() || isDestroyed()) return;
+        new AlertDialog.Builder(this)
+            .setTitle(heading)
+            .setMessage(message)
+            .setPositiveButton("OK", null)
+            .show();
+    }
+
+    private void chooseImportSaveSlot() {
+        final File game = resolveSaveGameDir();
+        if (game == null) {
+            showSaveResultDialog(
+                t("Импорт сохранения", "Import Save"),
+                t("Игра ещё не добавлена. Сначала добавьте дамп игры.", "No game installed yet. Add the game dump first."));
+            return;
+        }
+        final File saves = savesDir(game);
+        final String[] labels = new String[3];
+        for (int i = 0; i < 3; i++) {
+            final String fileName = saveSlotFileName(i + 1);
+            final File existing = new File(saves, fileName);
+            final String detail = existing.isFile()
+                ? formatBytes(existing.length())
+                : t("пусто", "empty");
+            labels[i] = t("Слот ", "Slot ") + (i + 1) + " (" + fileName + " — " + detail + ")";
+        }
+        new AlertDialog.Builder(this)
+            .setTitle(t("Выберите слот для импорта (.sav)", "Choose target slot for import (.sav)"))
+            .setItems(labels, new DialogInterface.OnClickListener() {
+                @Override public void onClick(DialogInterface dialog, int which) {
+                    pendingSaveSlot = which + 1;
+                    getPreferences(MODE_PRIVATE).edit().putInt("pending_save_slot", pendingSaveSlot).apply();
+                    Intent pick = new Intent(Intent.ACTION_OPEN_DOCUMENT);
+                    pick.addCategory(Intent.CATEGORY_OPENABLE);
+                    pick.setType("*/*");
+                    startActivityForResult(pick, PICK_SAVE_FILE);
+                }
+            })
+            .setNegativeButton(t("Отмена", "Cancel"), null)
+            .show();
+    }
+
+    private void importSaveFile(final Uri sourceUri, final int slot) {
+        final File game = resolveSaveGameDir();
+        if (game == null) {
+            showSaveResultDialog(
+                t("Импорт сохранения", "Import Save"),
+                t("Папка игры не найдена.", "Game directory not found."));
+            return;
+        }
+        final int targetSlot = (slot >= 1 && slot <= 3) ? slot : 1;
+        final String fileName = saveSlotFileName(targetSlot);
+        status.setText(t("Импортирую сохранение…", "Importing save file…"));
+        new Thread(new Runnable() { @Override public void run() {
+            File tmp = null;
+            boolean backedUp = false;
+            String error = null;
+            long writtenBytes = 0;
+            try {
+                final byte[] expectedHeader = "SQLite format 3\0".getBytes(java.nio.charset.StandardCharsets.US_ASCII);
+                final File saves = savesDir(game);
+                if (!saves.isDirectory() && !saves.mkdirs()) {
+                    throw new Exception(t("Не удалось создать папку saves", "Could not create saves directory"));
+                }
+                final File target = new File(saves, fileName);
+                tmp = new File(saves, fileName + ".tmp");
+                try (InputStream raw = getContentResolver().openInputStream(sourceUri)) {
+                    if (raw == null) throw new Exception(t("Не удалось открыть выбранный файл", "Could not open selected file"));
+                    final byte[] header = new byte[expectedHeader.length];
+                    int headerRead = 0;
+                    while (headerRead < header.length) {
+                        int n = raw.read(header, headerRead, header.length - headerRead);
+                        if (n < 0) break;
+                        headerRead += n;
+                    }
+                    if (headerRead != header.length || !java.util.Arrays.equals(header, expectedHeader)) {
+                        throw new Exception(t(
+                            "Файл не является корректной базой SQLite 3 (ожидается .sav с заголовком SQLite format 3).",
+                            "Selected file is not a valid SQLite 3 save (expected SQLite format 3 header)."));
+                    }
+                    try (FileOutputStream fos = new FileOutputStream(tmp)) {
+                        fos.write(header, 0, headerRead);
+                        writtenBytes += headerRead;
+                        final byte[] buffer = new byte[65536];
+                        int n;
+                        while ((n = raw.read(buffer)) > 0) {
+                            fos.write(buffer, 0, n);
+                            writtenBytes += n;
+                        }
+                        fos.getFD().sync();
+                    }
+                }
+                if (writtenBytes < 100) {
+                    throw new Exception(t("Файл сохранения слишком мал или повреждён", "Save file is too small or truncated"));
+                }
+                if (target.isFile()) {
+                    final File backup = new File(saves, fileName + ".bak");
+                    Files.copy(target.toPath(), backup.toPath(), java.nio.file.StandardCopyOption.REPLACE_EXISTING);
+                    backedUp = true;
+                }
+                // Clear stale SQLite journal/WAL files so the imported database is never paired with prior slot state.
+                for (String suffix : new String[] {"-wal", "-shm", "-journal"}) {
+                    Files.deleteIfExists(new File(saves, fileName + suffix).toPath());
+                }
+                Files.move(tmp.toPath(), target.toPath(), java.nio.file.StandardCopyOption.REPLACE_EXISTING);
+                tmp = null;
+            } catch (Exception e) {
+                error = e.getMessage() != null ? e.getMessage() : e.toString();
+            } finally {
+                if (tmp != null && tmp.exists()) tmp.delete();
+            }
+            final String failure = error;
+            final long bytes = writtenBytes;
+            final boolean hadBackup = backedUp;
+            runOnUiThread(new Runnable() { @Override public void run() {
+                if (failure != null) {
+                    showSaveResultDialog(t("Ошибка импорта сохранения", "Save Import Failed"), failure);
+                } else {
+                    String ok = t("Импортировано ", "Imported ") + formatBytes(bytes) + " -> " + fileName + " (" + t("Слот ", "Slot ") + targetSlot + ")";
+                    if (hadBackup) ok += "\n" + t("Предыдущее сохранение скопировано в ", "Previous save backed up as ") + fileName + ".bak";
+                    showSaveResultDialog(t("Сохранение импортировано", "Save Imported"), ok);
+                }
+            }});
+        }}).start();
+    }
+
+    private void chooseExportSave() {
+        final File game = resolveSaveGameDir();
+        if (game == null) {
+            showSaveResultDialog(
+                t("Экспорт сохранений", "Export Saves"),
+                t("Папка игры не найдена.", "Game directory not found."));
+            return;
+        }
+        final File storage = saveStorageDir(game);
+        final File saves = savesDir(game);
+        final File param = new File(new File(game, "_sd"), "SDLStorage.param");
+        final java.util.List<String> fileNames = new java.util.ArrayList<>();
+        final java.util.List<String> labels = new java.util.ArrayList<>();
+        final File[] entries = saves.listFiles();
+        if (entries != null) {
+            java.util.Arrays.sort(entries, new java.util.Comparator<File>() {
+                @Override public int compare(File a, File b) { return a.getName().compareTo(b.getName()); }
+            });
+            for (File f : entries) {
+                if (!f.isFile()) continue;
+                final String name = f.getName();
+                final boolean hasWal = new File(saves, name + "-wal").length() > 0;
+                fileNames.add(name);
+                labels.add(name + " (" + formatBytes(f.length()) + (hasWal ? ", +WAL" : "") + ")");
+            }
+        }
+        final boolean hasStorage = storage.isDirectory() || param.isFile();
+        if (hasStorage) {
+            fileNames.add(null);
+            labels.add(t("Весь каталог SDLStorage (.zip)", "Entire SDLStorage folder (.zip)"));
+        }
+        if (labels.isEmpty()) {
+            showSaveResultDialog(
+                t("Экспорт сохранений", "Export Saves"),
+                t("Сохранения ещё не найдены. Запустите игру или импортируйте .sav.", "No save files found yet. Launch the game once or import a .sav."));
+            return;
+        }
+        new AlertDialog.Builder(this)
+            .setTitle(t("Экспорт сохранений", "Export Saves"))
+            .setItems(labels.toArray(new String[0]), new DialogInterface.OnClickListener() {
+                @Override public void onClick(DialogInterface dialog, int which) {
+                    final String chosen = fileNames.get(which);
+                    if (chosen == null) {
+                        Intent i = new Intent(Intent.ACTION_CREATE_DOCUMENT);
+                        i.addCategory(Intent.CATEGORY_OPENABLE);
+                        i.setType("application/zip");
+                        i.putExtra(Intent.EXTRA_TITLE, "mewgenics-savedata-" + new java.text.SimpleDateFormat("yyyyMMdd-HHmmss", Locale.US).format(new java.util.Date()) + ".zip");
+                        startActivityForResult(i, EXPORT_SAVE_ZIP);
+                    } else {
+                        pendingExportFileName = chosen;
+                        getPreferences(MODE_PRIVATE).edit().putString("pending_export_file", chosen).apply();
+                        Intent i = new Intent(Intent.ACTION_CREATE_DOCUMENT);
+                        i.addCategory(Intent.CATEGORY_OPENABLE);
+                        i.setType("application/octet-stream");
+                        i.putExtra(Intent.EXTRA_TITLE, chosen);
+                        startActivityForResult(i, EXPORT_SAVE_FILE);
+                    }
+                }
+            })
+            .setNegativeButton(t("Отмена", "Cancel"), null)
+            .show();
+    }
+
+    private void exportSingleSaveFile(final Uri targetUri, final String fileName) {
+        final File game = resolveSaveGameDir();
+        if (game == null || fileName == null) {
+            showSaveResultDialog(
+                t("Экспорт сохранения", "Export Save"),
+                t("Не удалось определить файл сохранения.", "Could not resolve save file."));
+            return;
+        }
+        final File source = new File(savesDir(game), fileName);
+        status.setText(t("Экспортирую сохранение…", "Exporting save file…"));
+        new Thread(new Runnable() { @Override public void run() {
+            String error = null;
+            long bytes = 0;
+            try {
+                if (!source.isFile()) throw new Exception(t("Файл не найден: ", "File not found: ") + fileName);
+                try (InputStream in = new java.io.FileInputStream(source); OutputStream out = getContentResolver().openOutputStream(targetUri)) {
+                    if (out == null) throw new Exception(t("Не удалось открыть файл назначения", "Could not open target document"));
+                    copyStream(in, out);
+                    out.flush();
+                }
+                bytes = source.length();
+            } catch (Exception e) {
+                error = e.getMessage() != null ? e.getMessage() : e.toString();
+            }
+            final String failure = error;
+            final long exportedBytes = bytes;
+            runOnUiThread(new Runnable() { @Override public void run() {
+                if (failure != null) {
+                    showSaveResultDialog(t("Ошибка экспорта сохранения", "Save Export Failed"), failure);
+                } else {
+                    showSaveResultDialog(t("Сохранение экспортировано", "Save Exported"),
+                        t("Экспортировано ", "Exported ") + fileName + " (" + formatBytes(exportedBytes) + ")");
+                }
+            }});
+        }}).start();
+    }
+
+    private void exportSaveStorageZip(final Uri targetUri) {
+        final File game = resolveSaveGameDir();
+        if (game == null) {
+            showSaveResultDialog(
+                t("Экспорт сохранений", "Export Saves"),
+                t("Папка игры не найдена.", "Game directory not found."));
+            return;
+        }
+        final File sdDir = new File(game, "_sd");
+        final File storage = saveStorageDir(game);
+        final File param = new File(sdDir, "SDLStorage.param");
+        status.setText(t("Архивирую сохранения…", "Archiving save data…"));
+        new Thread(new Runnable() { @Override public void run() {
+            String error = null;
+            final long[] stats = {0, 0};
+            try (OutputStream raw = getContentResolver().openOutputStream(targetUri)) {
+                if (raw == null) throw new Exception(t("Не удалось открыть файл назначения", "Could not open target document"));
+                try (java.util.zip.ZipOutputStream zip = new java.util.zip.ZipOutputStream(raw)) {
+                    if (storage.isDirectory()) zipSaveDirectory(zip, storage, "SDLStorage/", stats);
+                    if (param.isFile()) {
+                        zip.putNextEntry(new ZipEntry("SDLStorage.param"));
+                        Files.copy(param.toPath(), zip);
+                        zip.closeEntry();
+                        stats[0]++;
+                        stats[1] += param.length();
+                    }
+                }
+            } catch (Exception e) {
+                error = e.getMessage() != null ? e.getMessage() : e.toString();
+            }
+            final String failure = error;
+            runOnUiThread(new Runnable() { @Override public void run() {
+                if (failure != null) {
+                    showSaveResultDialog(t("Ошибка экспорта сохранений", "Save Export Failed"), failure);
+                } else {
+                    showSaveResultDialog(t("Сохранения экспортированы", "Saves Exported"),
+                        t("Экспортировано файлов: ", "Exported files: ") + stats[0] + " (" + formatBytes(stats[1]) + ")");
+                }
+            }});
+        }}).start();
+    }
+
+    private static void zipSaveDirectory(java.util.zip.ZipOutputStream zip, File dir, String prefix, long[] stats) throws Exception {
+        final File[] children = dir.listFiles();
+        if (children == null) return;
+        java.util.Arrays.sort(children, new java.util.Comparator<File>() {
+            @Override public int compare(File a, File b) { return a.getName().compareTo(b.getName()); }
+        });
+        for (File child : children) {
+            if (Files.isSymbolicLink(child.toPath())) continue;
+            final String entryName = prefix + child.getName();
+            if (child.isDirectory()) {
+                zipSaveDirectory(zip, child, entryName + "/", stats);
+            } else if (child.isFile()) {
+                zip.putNextEntry(new ZipEntry(entryName));
+                Files.copy(child.toPath(), zip);
+                zip.closeEntry();
+                stats[0]++;
+                stats[1] += child.length();
+            }
+        }
+    }
+
     private static void copyStream(InputStream in, OutputStream out) throws java.io.IOException {
         byte[] buffer = new byte[65536];
         for (int n; (n = in.read(buffer)) > 0; ) out.write(buffer, 0, n);
@@ -1086,6 +1502,7 @@ public final class MainActivity extends Activity {
 
     // fresh — добавить игру из выбранной папки дампа (game_tree); иначе запустить выбранную или доделать её импорт.
     private void importAndStart(final boolean fresh) {
+        applyResolutionCanvas();
         final String value = selectedTree();
         final File game = activeGame();
         if (new File(game, "app.elf").isFile() && new File(game, "libs").isDirectory() && (new File(game, "eboot.bin").isFile() || findEbootDirect(game) != null) && (hasUnlinkedGameModules(game) || staleRelinkLayout(game))) {
@@ -1818,20 +2235,48 @@ public final class MainActivity extends Activity {
         final long offset;
         final byte[] orig;
         final byte[] patch;
+        final byte[] alt720;
+        final byte[] alt540;
         ElfPatch(long offset, String origHex, String patchHex) {
-            this(offset, origHex, patchHex, 0);
+            this(offset, origHex, patchHex, null, null, 0);
+        }
+        ElfPatch(long offset, String origHex, String patchHex, String hex720, String hex540) {
+            this(offset, origHex, patchHex, hex720, hex540, 0);
         }
         ElfPatch(long offset, String origHex, String patchHex, int nopPad) {
+            this(offset, origHex, patchHex, null, null, nopPad);
+        }
+        ElfPatch(long offset, String origHex, String patchHex, String hex720, String hex540, int nopPad) {
+            this(offset, hexToBytes(origHex), padPatch(hexToBytes(patchHex), nopPad),
+                 hex720 != null ? padPatch(hexToBytes(hex720), nopPad) : null,
+                 hex540 != null ? padPatch(hexToBytes(hex540), nopPad) : null);
+        }
+        private ElfPatch(long offset, byte[] orig, byte[] patch, byte[] alt720, byte[] alt540) {
             this.offset = offset;
-            this.orig = hexToBytes(origHex);
-            byte[] p = hexToBytes(patchHex);
-            if (nopPad > 0) {
-                this.patch = new byte[p.length + nopPad];
-                System.arraycopy(p, 0, this.patch, 0, p.length);
-                java.util.Arrays.fill(this.patch, p.length, this.patch.length, (byte) 0x90);
-            } else {
-                this.patch = p;
-            }
+            this.orig = orig;
+            this.patch = patch;
+            this.alt720 = alt720;
+            this.alt540 = alt540;
+        }
+        static ElfPatch revert(long offset, String brokenHex, int brokenNopPad, String cleanOrigHex) {
+            return new ElfPatch(offset, padPatch(hexToBytes(brokenHex), brokenNopPad), hexToBytes(cleanOrigHex), null, null);
+        }
+        private static byte[] padPatch(byte[] p, int nopPad) {
+            if (nopPad <= 0) return p;
+            byte[] out = new byte[p.length + nopPad];
+            System.arraycopy(p, 0, out, 0, p.length);
+            java.util.Arrays.fill(out, p.length, out.length, (byte) 0x90);
+            return out;
+        }
+        byte[] targetFor(String profile) {
+            if ("720".equals(profile) && alt720 != null) return alt720;
+            if ("540".equals(profile) && alt540 != null) return alt540;
+            return patch;
+        }
+        boolean matchesAnyTarget(byte[] cur) {
+            return java.util.Arrays.equals(cur, patch)
+                || (alt720 != null && java.util.Arrays.equals(cur, alt720))
+                || (alt540 != null && java.util.Arrays.equals(cur, alt540));
         }
     }
 
@@ -1854,28 +2299,36 @@ public final class MainActivity extends Activity {
     }
 
     private static final ElfPatch[] MEWGENICS_PATCHES = {
-        // 1080p холст, буферы вывода SDL_GPU, режим экрана и экран мыши
-        new ElfPatch(15222337L, "000f000070080000", "8007000038040000"),
-        new ElfPatch(15224306L, "000f000070080000", "8007000038040000"),
-        new ElfPatch(15231890L, "000f000070080000", "8007000038040000"),
-        new ElfPatch(15232065L, "000f000070080000", "8007000038040000"),
-        new ElfPatch(15234762L, "000f000070080000", "8007000038040000"),
-        new ElfPatch(15235997L, "000f000070080000", "8007000038040000"),
-        new ElfPatch(19424222L, "000f000070080000", "8007000038040000"),
-        new ElfPatch(15235735L, "70080000", "38040000"),
-        new ElfPatch(15235822L, "000f0000", "80070000"),
-        new ElfPatch(15235828L, "000f0000", "80070000"),
-        new ElfPatch(15235892L, "70080000", "38040000"),
-        new ElfPatch(15235940L, "000f0000", "80070000"),
-        new ElfPatch(15235946L, "70080000", "38040000"),
-        new ElfPatch(15222139L, "000000000000f03f", "000000000000e03f"),
-        new ElfPatch(19423100L, "000f0000", "80070000"),
-        new ElfPatch(19423169L, "70080000", "38040000"),
-        new ElfPatch(19391694L, "498b7d10488d735c488d5358e801b8faff", "c7435c80070000c74358380400000f1f00"),
+        // Render canvas & SDL_GPU swapchain (supports 1080p / 720p / 540p while keeping mouse bounds at 1080p)
+        new ElfPatch(15222337L, "000f000070080000", "8007000038040000", "00050000d0020000", "c00300001c020000"),
+        new ElfPatch(15224306L, "000f000070080000", "8007000038040000", "00050000d0020000", "c00300001c020000"),
+        new ElfPatch(15231890L, "000f000070080000", "8007000038040000", "00050000d0020000", "c00300001c020000"),
+        new ElfPatch(15232065L, "000f000070080000", "8007000038040000", "00050000d0020000", "c00300001c020000"),
+        new ElfPatch(15234762L, "000f000070080000", "8007000038040000", "00050000d0020000", "c00300001c020000"),
+        new ElfPatch(15235997L, "000f000070080000", "8007000038040000", "00050000d0020000", "c00300001c020000"),
+        new ElfPatch(19424222L, "000f000070080000", "8007000038040000", "00050000d0020000", "c00300001c020000"),
+        new ElfPatch(15235735L, "70080000", "38040000", "d0020000", "1c020000"),
+        new ElfPatch(15235822L, "000f0000", "80070000", "00050000", "c0030000"),
+        new ElfPatch(15235828L, "000f0000", "80070000", "00050000", "c0030000"),
+        new ElfPatch(15235892L, "70080000", "38040000", "d0020000", "1c020000"),
+        new ElfPatch(15235940L, "000f0000", "80070000", "00050000", "c0030000"),
+        new ElfPatch(15235946L, "70080000", "38040000", "d0020000", "1c020000"),
+        new ElfPatch(15222139L, "000000000000f03f", "000000000000e03f", "555555555555d53f", "000000000000d03f"),
+        new ElfPatch(19423100L, "000f0000", "80070000", "00050000", "c0030000"),
+        new ElfPatch(19423169L, "70080000", "38040000", "d0020000", "1c020000"),
+        new ElfPatch(19391694L, "498b7d10488d735c488d5358e801b8faff", "c7435c80070000c74358380400000f1f00", "c7435c00050000c74358d00200000f1f00", "c7435cc0030000c743581c0200000f1f00"),
+        // Mouse bounds stay at 1920x1080 so TouchControlsView + NativeMouse stay aligned across resolutions
         new ElfPatch(27708552L, "000f000070080000", "8007000038040000"),
         new ElfPatch(14837120L, "03", "01"),
         // SWF BitmapFillAtlas 4096 (против вылетов на заставках)
         new ElfPatch(15671154L, "e8b91dfaff", "b800100000"),
+        // Revert buggy LinearAllocator fast paths from k50.1 (missing stack canary/bounds check) back to clean PS5 bytes
+        ElfPatch.revert(17791361L,
+            "4889b570ffffff4189d685d27404448b7344458d2436e935010000", 309,
+            "4189d6488b00488945d085d27404448b7344458d24364531ed443b6338bf200000004889b570ffffff48c745b800000000410f96c5e8456e2c00c5f81005e7b7620048b96c6f636b73697a65488945b049b9200000002d0000004c8d05dd70610048c745c01700000048c745c81f0000004c898d78ffffff4c894580c5f811004889480fc6401700488d05e58a6300c5f857c0c5f811459048c745a00600000048c745a80f00000066c745947274c745904173736548894588488b4588488d3d1b289c00488d55b0488d4d904489ee4889442410c5f8108578ffffffc5f8110424e84995e9ff488b45a84883f8107221488b7d90488d70014881fe00100000720b488b7ff84883c0284889c6e87e6d2c00488b45c848c745a00000000048c745a80f000000c64590004883f8107221488b7db0488d70014881fe00100000720b488b7ff84883c0284889c6e83f6d2c00"),
+        ElfPatch.revert(17792127L,
+            "4889f3e927010000", 295,
+            "418b47444531e4bf300000004889f34401f0413b473848c745b800000000410f96c4e85a6b2c00c5fc10055a6e6100488945b049b939000000360000004c8d05fc6d610048c745c02000000048c745c82f0000004c898d78ffffff4c894580c5fc1100c6402000488d056c806400c5f857c0c5f811459048c745a00600000048c745a80f00000066c745947274c745904173736548894588488b4588488d3d3e259c00488d55b0488d4d904489e64889442410c5f8108578ffffffc5f8110424e86c92e9ff488b45a84883f8107221488b7d90488d70014881fe00100000720b488b7ff84883c0284889c6e8a16a2c00488b45c848c745a00000000048c745a80f000000c64590004883f8107221488b7db0488d70014881fe00100000720b488b7ff84883c0284889c6e8626a2c00"),
         // Оптимизации аллокатора TLSF (lzcnt/tzcnt)
         new ElfPatch(14832975L, "b93f00000031d2662e0f1f840000000000480fa3c8721348ffc9ffc283fa4075f0", "f3480fbdd0b93f0000004829d183fa4075180f1f8400000000000f1f8000000000"),
         new ElfPatch(14833209L, "b83f0000006690480fa3c1721548ffc841ffc74183ff4075ee", "f34c0fbdf9b83f0000004c29f84183ff40750f660f1f440000"),
@@ -1896,7 +2349,10 @@ public final class MainActivity extends Activity {
         // Линеаризация и знак координат мыши
         new ElfPatch(14835881L, "83faff0f84fb000000", "e9ff0000000f1f4000"),
         new ElfPatch(14837357L, "0fb7bd2affffff", "0fbfbd2affffff"),
-        new ElfPatch(14837364L, "0fb78528ffffff", "0fbf8528ffffff")
+        new ElfPatch(14837364L, "0fb78528ffffff", "0fbf8528ffffff"),
+        // Anti-slowmo: raise max accumulated frame-time clamp from 8 frames (133ms) to 32 frames (533ms)
+        new ElfPatch(15216624L, "488d14cd00000000", "4889ca48c1e20590"),
+        new ElfPatch(15245302L, "488d14c500000000", "4889c248c1e20590")
     };
 
     private ElfPatchStatus inspectMewgenicsElf(File elf, boolean apply) {
@@ -1905,6 +2361,7 @@ public final class MainActivity extends Activity {
             result.error = "app.elf is missing";
             return result;
         }
+        final String resProfile = desiredResProfile();
         boolean modified = false;
         try (java.io.RandomAccessFile raf = new java.io.RandomAccessFile(elf, apply ? "rw" : "r")) {
             if (raf.length() < 64) throw new Exception("ELF header is truncated");
@@ -1923,8 +2380,9 @@ public final class MainActivity extends Activity {
                 raf.seek(p.offset);
                 byte[] cur = new byte[p.orig.length];
                 raf.readFully(cur);
-                if (java.util.Arrays.equals(cur, p.patch)) result.patched++;
-                else if (java.util.Arrays.equals(cur, p.orig)) pending.add(p);
+                byte[] target = p.targetFor(resProfile);
+                if (java.util.Arrays.equals(cur, target)) result.patched++;
+                else if (java.util.Arrays.equals(cur, p.orig) || p.matchesAnyTarget(cur)) pending.add(p);
                 else result.incompatible++;
             }
 
@@ -1933,17 +2391,18 @@ public final class MainActivity extends Activity {
             if (apply && result.incompatible == 0) {
                 for (ElfPatch p : pending) {
                     raf.seek(p.offset);
-                    raf.write(p.patch);
+                    raf.write(p.targetFor(resProfile));
                     modified = true;
                 }
                 if (modified) raf.getFD().sync();
                 result.patched = 0;
                 result.pending = 0;
                 for (ElfPatch p : MEWGENICS_PATCHES) {
+                    byte[] target = p.targetFor(resProfile);
                     raf.seek(p.offset);
-                    byte[] cur = new byte[p.patch.length];
+                    byte[] cur = new byte[target.length];
                     raf.readFully(cur);
-                    if (java.util.Arrays.equals(cur, p.patch)) result.patched++;
+                    if (java.util.Arrays.equals(cur, target)) result.patched++;
                     else result.pending++;
                 }
                 if (result.patched != MEWGENICS_PATCHES.length) result.error = "post-patch verification failed";
@@ -1959,7 +2418,7 @@ public final class MainActivity extends Activity {
             File[] files = cacheDir.listFiles();
             if (files != null) for (File f : files) if (f.getName().contains("app.elf")) f.delete();
         }
-        android.util.Log.i("AnyPS5", "app.elf patches: " + result.patched + "/" + MEWGENICS_PATCHES.length
+        android.util.Log.i("AnyPS5", "app.elf patches (" + resProfile + "p): " + result.patched + "/" + MEWGENICS_PATCHES.length
                 + " verified, " + result.pending + " pending, " + result.incompatible + " incompatible"
                 + (result.error == null ? "" : " (" + result.error + ")"));
         return result;
