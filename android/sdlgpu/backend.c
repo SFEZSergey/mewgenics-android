@@ -24,6 +24,8 @@
 
 extern SDL_GPUBootstrap VulkanDriver;
 extern bool Aps5SdlGpu_VulkanSupportsTextureFormat(SDL_GPURenderer *renderer, SDL_GPUTextureFormat format);
+extern void Aps5SdlGpu_InitVulkanPipelineCache(SDL_GPURenderer *renderer, const char *dir);
+extern void Aps5SdlGpu_SaveVulkanPipelineCache(SDL_GPURenderer *renderer, const char *dir);
 
 static SDL_GPUDevice real;
 static bool tracing;       // APS5_SDLGPU_TRACE=1: pass shapes, viewports, scissors, pipelines, uploads in the log
@@ -277,13 +279,27 @@ static void dumpCounts(void)
 // Agc path: "[fps] N (frame M)" every 5 s; while the file APS5_DUMP_TRIGGER exists, the canvas of one
 // frame (at most one per second) goes to frame_000.bmp next to it, scaled down by APS5_DUMP_SCALE.
 static Uint64 presents;
+static int liveFpsX10 = -1;
+EXPORT float Aps5SdlGpu_GetFps(void)
+{
+    const int v = __atomic_load_n(&liveFpsX10, __ATOMIC_RELAXED);
+    return v >= 0 ? (float)v / 10.0f : -1.0f;
+}
 static void countPresent(void)
 {
     static Uint64 since, startFrames;
+    static Uint64 liveSince, liveStartFrames;
     struct timespec ts;
     clock_gettime(CLOCK_MONOTONIC, &ts);
     const Uint64 ms = (Uint64)ts.tv_sec * 1000 + (Uint64)ts.tv_nsec / 1000000;
     ++presents;
+    if (!liveSince) { liveSince = ms; liveStartFrames = presents; }
+    else if (ms - liveSince >= 500) {
+        const int fpsX10 = (int)((presents - liveStartFrames) * 10000 / (ms - liveSince));
+        __atomic_store_n(&liveFpsX10, fpsX10, __ATOMIC_RELAXED);
+        liveSince = ms;
+        liveStartFrames = presents;
+    }
     if (!since) { since = ms; startFrames = presents; return; }
     if (ms - since >= 5000) {
         fprintf(stderr, "[fps] %.2f (frame %llu)\n", (double)(presents - startFrames) * 1000.0 / (double)(ms - since), (unsigned long long)presents);
@@ -425,14 +441,28 @@ static void texDump(SDL_GPUCommandBuffer *cb)
     }
 }
 
+static bool envFlagEnabled(const char *name)
+{
+    const char *v = getenv(name);
+    return v != NULL && *v != '\0' && strcmp(v, "0") != 0;
+}
+
 static struct timespec lastPresentTime;
 static void limitFps(void)
 {
+    static uint64_t targetNs = UINT64_MAX;
+    if (targetNs == UINT64_MAX) {
+        const char *lim = getenv("APS5_FPS_LIMIT");
+        int fps = lim ? atoi(lim) : 60;
+        if (lim && strcmp(lim, "0") == 0) targetNs = 0;
+        else if (fps >= 10 && fps <= 240) targetNs = 1000000000ULL / (uint64_t)fps;
+        else targetNs = 16666667ULL; // 60 FPS (~16.67 ms)
+    }
+    if (targetNs == 0) return;
     struct timespec now;
     clock_gettime(CLOCK_MONOTONIC, &now);
     if (lastPresentTime.tv_sec != 0) {
         uint64_t diffNs = (uint64_t)(now.tv_sec - lastPresentTime.tv_sec) * 1000000000ULL + (uint64_t)(now.tv_nsec - lastPresentTime.tv_nsec);
-        const uint64_t targetNs = 16666667ULL; // 60 FPS (~16.67 ms)
         if (diffNs < targetNs) {
             uint64_t waitNs = targetNs - diffNs;
             struct timespec req = {(time_t)(waitNs / 1000000000ULL), (long)(waitNs % 1000000000ULL)};
@@ -442,10 +472,14 @@ static void limitFps(void)
     clock_gettime(CLOCK_MONOTONIC, &lastPresentTime);
 }
 
+static void reportPipelineCache(void);
+static void maybeFlushVkPipelineCache(void);
+
 static uint64_t submitFrame(uint64_t a0, uint64_t (*submit)(uint64_t), bool returnsFence)
 {
     texDump((SDL_GPUCommandBuffer *)(uintptr_t)a0);
     dumpCounts();
+    reportPipelineCache();
     SDL_GPUCommandBuffer *cb = (SDL_GPUCommandBuffer *)(uintptr_t)a0;
     SDL_GPURenderer *renderer = real.driverData;
     const bool presenting = finishPresent(a0, true);
@@ -473,6 +507,7 @@ static uint64_t submitFrame(uint64_t a0, uint64_t (*submit)(uint64_t), bool retu
     }
     if (presenting) {
         countPresent();
+        maybeFlushVkPipelineCache();
         limitFps();
     }
     if (dump) writeDump(renderer);
@@ -837,6 +872,247 @@ static uint64_t L_CopyTextureToTexture(uint64_t a0, uint64_t a1, uint64_t a2, ui
     return result;
 }
 
+// ---- Shader & GraphicsPipeline cache: Mewgenics creates and releases SDL_GPUGraphicsPipelines
+// frequently (cheap on PS5 AGC, catastrophic on Mali Vulkan where each recreate re-runs
+// cmpbe_v2_compile_multiple_shaders on CPU). Deduplicate shaders and pipelines and defer releases.
+static bool pipelineCacheOn = true;
+static bool shaderSwitchesOn;
+static SDL_Mutex *cacheLock;
+
+typedef struct ShaderKey
+{
+    Uint64 codeHash;
+    size_t codeSize;
+    Uint32 stage;
+    Uint32 format;
+    Uint32 numSamplers;
+    Uint32 numStorageTextures;
+    Uint32 numStorageBuffers;
+    Uint32 numUniformBuffers;
+} ShaderKey;
+
+typedef struct CachedShader
+{
+    ShaderKey key;
+    void *shader;
+} CachedShader;
+
+static CachedShader shaderCache[512];
+static int shaderCacheCount;
+static unsigned long shaderCacheHits, shaderCacheMisses, shaderReleasesKept;
+
+typedef struct ColorTargetKey
+{
+    Uint32 format;
+    Uint32 srcColor;
+    Uint32 dstColor;
+    Uint32 colorOp;
+    Uint32 srcAlpha;
+    Uint32 dstAlpha;
+    Uint32 alphaOp;
+    Uint8 colorWriteMask;
+    Uint8 enableBlend;
+    Uint8 enableColorWriteMask;
+} ColorTargetKey;
+
+typedef struct VertexBufKey
+{
+    Uint32 slot;
+    Uint32 pitch;
+    Uint32 inputRate;
+    Uint32 instanceStepRate;
+} VertexBufKey;
+
+typedef struct VertexAttrKey
+{
+    Uint32 location;
+    Uint32 bufferSlot;
+    Uint32 format;
+    Uint32 offset;
+} VertexAttrKey;
+
+typedef struct PipelineKey
+{
+    void *vertexShader;
+    void *fragmentShader;
+    Uint32 primitiveType;
+    Uint32 fillMode;
+    Uint32 cullMode;
+    Uint32 frontFace;
+    float depthBiasConstant;
+    float depthBiasClamp;
+    float depthBiasSlope;
+    Uint8 enableDepthBias;
+    Uint8 enableDepthClip;
+    Uint32 sampleCount;
+    Uint32 sampleMask;
+    Uint8 enableMask;
+    Uint32 depthCompareOp;
+    Uint8 enableDepthTest;
+    Uint8 enableDepthWrite;
+    Uint8 enableStencilTest;
+    Uint8 stencilCompareMask;
+    Uint8 stencilWriteMask;
+    Uint32 frontFail;
+    Uint32 frontPass;
+    Uint32 frontDepthFail;
+    Uint32 frontCompare;
+    Uint32 backFail;
+    Uint32 backPass;
+    Uint32 backDepthFail;
+    Uint32 backCompare;
+    Uint8 hasDepthStencilTarget;
+    Uint32 depthStencilFormat;
+    Uint32 numColorTargets;
+    ColorTargetKey colorTargets[8];
+    Uint32 numVertexBuffers;
+    VertexBufKey vertexBuffers[8];
+    Uint32 numVertexAttributes;
+    VertexAttrKey vertexAttributes[16];
+} PipelineKey;
+
+typedef struct CachedPipeline
+{
+    Uint64 hash;
+    PipelineKey key;
+    void *pipeline;
+} CachedPipeline;
+
+static CachedPipeline pipelineCache[1024];
+static int pipelineCacheCount;
+static unsigned long pipelineCacheHits, pipelineCacheMisses, pipelineReleasesKept;
+static bool vkCacheDirty;
+static Uint64 vkCacheDirtySec;
+
+static Uint64 monotonicSec(void)
+{
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (Uint64)ts.tv_sec;
+}
+
+static void reportPipelineCache(void)
+{
+    static Uint64 lastSec;
+    static unsigned long lastTotal;
+    if (!pipelineCacheOn) return;
+    const Uint64 now = monotonicSec();
+    if (now < lastSec + 5) return;
+    lastSec = now;
+    const unsigned long total = pipelineCacheHits + pipelineCacheMisses + shaderCacheHits + shaderCacheMisses;
+    if (total == lastTotal) return;
+    lastTotal = total;
+    fprintf(stderr, "[sdlgpu] pcache: pipelines %d (hits %lu, misses %lu, kept %lu) | shaders %d (hits %lu, misses %lu, kept %lu)\n",
+            pipelineCacheCount, pipelineCacheHits, pipelineCacheMisses, pipelineReleasesKept,
+            shaderCacheCount, shaderCacheHits, shaderCacheMisses, shaderReleasesKept);
+}
+
+static void maybeFlushVkPipelineCache(void)
+{
+    if (!vkCacheDirty) return;
+    const Uint64 now = monotonicSec();
+    // Wait until pipeline creation has been quiet for 5s so disk I/O never stalls combat.
+    if (now < vkCacheDirtySec + 5) return;
+    vkCacheDirty = false;
+    Aps5SdlGpu_SaveVulkanPipelineCache(real.driverData, shaderDir);
+}
+
+static bool buildPipelineKey(const SDL_GPUGraphicsPipelineCreateInfo *p, PipelineKey *out)
+{
+    if (!p) return false;
+    if (p->target_info.num_color_targets > 8 ||
+        p->vertex_input_state.num_vertex_buffers > 8 ||
+        p->vertex_input_state.num_vertex_attributes > 16) return false;
+    if (p->target_info.num_color_targets && !p->target_info.color_target_descriptions) return false;
+    if (p->vertex_input_state.num_vertex_buffers && !p->vertex_input_state.vertex_buffer_descriptions) return false;
+    if (p->vertex_input_state.num_vertex_attributes && !p->vertex_input_state.vertex_attributes) return false;
+
+    memset(out, 0, sizeof(*out));
+    out->vertexShader = (void *)p->vertex_shader;
+    out->fragmentShader = (void *)p->fragment_shader;
+    out->primitiveType = (Uint32)p->primitive_type;
+
+    out->fillMode = (Uint32)p->rasterizer_state.fill_mode;
+    out->cullMode = (Uint32)p->rasterizer_state.cull_mode;
+    out->frontFace = (Uint32)p->rasterizer_state.front_face;
+    out->enableDepthBias = p->rasterizer_state.enable_depth_bias ? 1 : 0;
+    if (out->enableDepthBias) {
+        out->depthBiasConstant = p->rasterizer_state.depth_bias_constant_factor == 0.0f ? 0.0f : p->rasterizer_state.depth_bias_constant_factor;
+        out->depthBiasClamp = p->rasterizer_state.depth_bias_clamp == 0.0f ? 0.0f : p->rasterizer_state.depth_bias_clamp;
+        out->depthBiasSlope = p->rasterizer_state.depth_bias_slope_factor == 0.0f ? 0.0f : p->rasterizer_state.depth_bias_slope_factor;
+    }
+    out->enableDepthClip = p->rasterizer_state.enable_depth_clip ? 1 : 0;
+
+    out->sampleCount = (Uint32)p->multisample_state.sample_count;
+    out->enableMask = p->multisample_state.enable_mask ? 1 : 0;
+    if (out->enableMask) {
+        out->sampleMask = p->multisample_state.sample_mask;
+    }
+
+    const SDL_GPUDepthStencilState *d = &p->depth_stencil_state;
+    out->enableDepthTest = d->enable_depth_test ? 1 : 0;
+    out->enableDepthWrite = d->enable_depth_write ? 1 : 0;
+    if (out->enableDepthTest) {
+        out->depthCompareOp = (Uint32)d->compare_op;
+    }
+    out->enableStencilTest = d->enable_stencil_test ? 1 : 0;
+    if (out->enableStencilTest) {
+        out->stencilCompareMask = d->compare_mask;
+        out->stencilWriteMask = d->write_mask;
+        out->frontFail = (Uint32)d->front_stencil_state.fail_op;
+        out->frontPass = (Uint32)d->front_stencil_state.pass_op;
+        out->frontDepthFail = (Uint32)d->front_stencil_state.depth_fail_op;
+        out->frontCompare = (Uint32)d->front_stencil_state.compare_op;
+        out->backFail = (Uint32)d->back_stencil_state.fail_op;
+        out->backPass = (Uint32)d->back_stencil_state.pass_op;
+        out->backDepthFail = (Uint32)d->back_stencil_state.depth_fail_op;
+        out->backCompare = (Uint32)d->back_stencil_state.compare_op;
+    }
+
+    out->hasDepthStencilTarget = p->target_info.has_depth_stencil_target ? 1 : 0;
+    if (out->hasDepthStencilTarget) {
+        out->depthStencilFormat = (Uint32)p->target_info.depth_stencil_format;
+    }
+    out->numColorTargets = p->target_info.num_color_targets;
+    for (Uint32 i = 0; i < p->target_info.num_color_targets; ++i) {
+        const SDL_GPUColorTargetDescription *c = &p->target_info.color_target_descriptions[i];
+        const SDL_GPUColorTargetBlendState *b = &c->blend_state;
+        out->colorTargets[i].format = (Uint32)c->format;
+        out->colorTargets[i].enableBlend = b->enable_blend ? 1 : 0;
+        if (b->enable_blend) {
+            out->colorTargets[i].srcColor = (Uint32)b->src_color_blendfactor;
+            out->colorTargets[i].dstColor = (Uint32)b->dst_color_blendfactor;
+            out->colorTargets[i].colorOp = (Uint32)b->color_blend_op;
+            out->colorTargets[i].srcAlpha = (Uint32)b->src_alpha_blendfactor;
+            out->colorTargets[i].dstAlpha = (Uint32)b->dst_alpha_blendfactor;
+            out->colorTargets[i].alphaOp = (Uint32)b->alpha_blend_op;
+        }
+        out->colorTargets[i].enableColorWriteMask = b->enable_color_write_mask ? 1 : 0;
+        if (b->enable_color_write_mask) {
+            out->colorTargets[i].colorWriteMask = (Uint8)b->color_write_mask;
+        }
+    }
+
+    out->numVertexBuffers = p->vertex_input_state.num_vertex_buffers;
+    for (Uint32 i = 0; i < p->vertex_input_state.num_vertex_buffers; ++i) {
+        const SDL_GPUVertexBufferDescription *vb = &p->vertex_input_state.vertex_buffer_descriptions[i];
+        out->vertexBuffers[i].slot = vb->slot;
+        out->vertexBuffers[i].pitch = vb->pitch;
+        out->vertexBuffers[i].inputRate = (Uint32)vb->input_rate;
+        out->vertexBuffers[i].instanceStepRate = vb->instance_step_rate;
+    }
+
+    out->numVertexAttributes = p->vertex_input_state.num_vertex_attributes;
+    for (Uint32 i = 0; i < p->vertex_input_state.num_vertex_attributes; ++i) {
+        const SDL_GPUVertexAttribute *va = &p->vertex_input_state.vertex_attributes[i];
+        out->vertexAttributes[i].location = va->location;
+        out->vertexAttributes[i].bufferSlot = va->buffer_slot;
+        out->vertexAttributes[i].format = (Uint32)va->format;
+        out->vertexAttributes[i].offset = va->offset;
+    }
+    return true;
+}
+
 // ---- Diagnostics: pipelines (state, shaders by PSSL hash) and the first render passes.
 typedef struct ShaderName
 {
@@ -853,9 +1129,61 @@ static Uint64 shaderHash(const void *shader)
 }
 static uint64_t L_CreateShader(uint64_t a0, uint64_t a1)
 {
+    const SDL_GPUShaderCreateInfo *info = (const SDL_GPUShaderCreateInfo *)(uintptr_t)a1;
+    ShaderKey key;
+    const bool cacheable = pipelineCacheOn && info && info->code && info->code_size;
+    if (cacheable) {
+        memset(&key, 0, sizeof(key));
+        key.codeHash = fnv1a(info->code, info->code_size);
+        key.codeSize = info->code_size;
+        key.stage = (Uint32)info->stage;
+        key.format = (Uint32)info->format;
+        key.numSamplers = info->num_samplers;
+        key.numStorageTextures = info->num_storage_textures;
+        key.numStorageBuffers = info->num_storage_buffers;
+        key.numUniformBuffers = info->num_uniform_buffers;
+        SDL_LockMutex(cacheLock);
+        for (int i = 0; i < shaderCacheCount; ++i) {
+            if (memcmp(&shaderCache[i].key, &key, sizeof(key)) == 0) {
+                ++shaderCacheHits;
+                void *hit = shaderCache[i].shader;
+                SDL_UnlockMutex(cacheLock);
+                return (uint64_t)(uintptr_t)hit;
+            }
+        }
+        SDL_UnlockMutex(cacheLock);
+    }
     const uint64_t shader = A_CreateShader(a0, a1);
-    if (shader) shaderNames[__atomic_fetch_add(&shaderNameNext, 1, __ATOMIC_RELAXED) % (int)SDL_arraysize(shaderNames)] = (ShaderName){(void *)(uintptr_t)shader, lastShaderHash};
+    if (shader) {
+        const Uint64 h = cacheable ? key.codeHash : lastShaderHash;
+        shaderNames[__atomic_fetch_add(&shaderNameNext, 1, __ATOMIC_RELAXED) % (int)SDL_arraysize(shaderNames)] = (ShaderName){(void *)(uintptr_t)shader, h};
+        if (cacheable) {
+            SDL_LockMutex(cacheLock);
+            ++shaderCacheMisses;
+            if (shaderCacheCount < (int)SDL_arraysize(shaderCache)) {
+                shaderCache[shaderCacheCount++] = (CachedShader){key, (void *)(uintptr_t)shader};
+            }
+            SDL_UnlockMutex(cacheLock);
+        }
+    }
     return shader;
+}
+static uint64_t L_ReleaseShader(uint64_t a0, uint64_t a1)
+{
+    void *shader = (void *)(uintptr_t)a1;
+    if (!shader) return 0;
+    if (pipelineCacheOn) {
+        SDL_LockMutex(cacheLock);
+        for (int i = 0; i < shaderCacheCount; ++i) {
+            if (shaderCache[i].shader == shader) {
+                ++shaderReleasesKept;
+                SDL_UnlockMutex(cacheLock);
+                return 0;
+            }
+        }
+        SDL_UnlockMutex(cacheLock);
+    }
+    return A_ReleaseShader(a0, a1);
 }
 // ---- Per-shader switches for finding a culprit: draws whose fragment shader hash (PSSL FNV, as in the
 // logs) is listed in APS5_SDLGPU_SKIP_FS are dropped; in APS5_SDLGPU_NEAREST_FS their fragment samplers
@@ -992,30 +1320,79 @@ static uint64_t L_DrawPrimitives(uint64_t a0, uint64_t a1, uint64_t a2, uint64_t
 static uint64_t L_CreateGraphicsPipeline(uint64_t a0, uint64_t a1)
 {
     const SDL_GPUGraphicsPipelineCreateInfo *p = (const SDL_GPUGraphicsPipelineCreateInfo *)(uintptr_t)a1;
-    const SDL_GPUDepthStencilState *d = &p->depth_stencil_state;
-    char targets[256] = "";
-    for (Uint32 i = 0; i < p->target_info.num_color_targets && i < 4; ++i) {
-        const SDL_GPUColorTargetDescription *c = &p->target_info.color_target_descriptions[i];
-        const SDL_GPUColorTargetBlendState *b = &c->blend_state;
-        char one[64];
-        snprintf(one, sizeof(one), " c%u fmt %d blend %d %d/%d/%d %d/%d/%d mask %s0x%x", i, (int)c->format, b->enable_blend, b->src_color_blendfactor, b->dst_color_blendfactor,
-                 b->color_blend_op, b->src_alpha_blendfactor, b->dst_alpha_blendfactor, b->alpha_blend_op, b->enable_color_write_mask ? "" : "(off)", b->color_write_mask);
-        strncat(targets, one, sizeof(targets) - strlen(targets) - 1);
+    if (!p) return 0;
+    PipelineKey key;
+    const bool cacheable = pipelineCacheOn && buildPipelineKey(p, &key);
+    Uint64 keyHash = 0;
+    if (cacheable) {
+        keyHash = fnv1a((const Uint8 *)&key, sizeof(key));
+        SDL_LockMutex(cacheLock);
+        for (int i = 0; i < pipelineCacheCount; ++i) {
+            if (pipelineCache[i].hash == keyHash && memcmp(&pipelineCache[i].key, &key, sizeof(key)) == 0) {
+                ++pipelineCacheHits;
+                void *hit = pipelineCache[i].pipeline;
+                SDL_UnlockMutex(cacheLock);
+                return (uint64_t)(uintptr_t)hit;
+            }
+        }
+        SDL_UnlockMutex(cacheLock);
     }
     const uint64_t pipeline = A_CreateGraphicsPipeline(a0, a1);
-    const Uint64 fsHash = shaderHash(p->fragment_shader);
-    const int flags = (listed("APS5_SDLGPU_SKIP_FS", fsHash) ? 1 : 0) | (listed("APS5_SDLGPU_NEAREST_FS", fsHash) ? 2 : 0);
-    if (pipeline && flags) {
-        pipelineFlags[__atomic_fetch_add(&pipelineFlagNext, 1, __ATOMIC_RELAXED) % (int)SDL_arraysize(pipelineFlags)] = (PipelineFlags){(void *)(uintptr_t)pipeline, flags};
-        fprintf(stderr, "[sdlgpu] pipeline %p (fs %016llx): %s%s\n", (void *)(uintptr_t)pipeline, (unsigned long long)fsHash, flags & 1 ? "skipped " : "", flags & 2 ? "nearest samplers" : "");
+    if (pipeline && cacheable) {
+        SDL_LockMutex(cacheLock);
+        ++pipelineCacheMisses;
+        if (pipelineCacheCount < (int)SDL_arraysize(pipelineCache)) {
+            pipelineCache[pipelineCacheCount++] = (CachedPipeline){keyHash, key, (void *)(uintptr_t)pipeline};
+        }
+        vkCacheDirty = true;
+        vkCacheDirtySec = monotonicSec();
+        SDL_UnlockMutex(cacheLock);
     }
-    fprintf(stderr, "[sdlgpu] pipeline %p: vs %016llx fs %016llx prim %d cull %d depth test %d write %d cmp %d | stencil %d cmp %d/%d ops f(%d %d %d) b(%d %d %d) masks %02x/%02x | ds %d fmt %d |%s\n",
-            (void *)(uintptr_t)pipeline, (unsigned long long)shaderHash(p->vertex_shader), (unsigned long long)shaderHash(p->fragment_shader), (int)p->primitive_type,
-            (int)p->rasterizer_state.cull_mode, d->enable_depth_test, d->enable_depth_write, (int)d->compare_op, d->enable_stencil_test, (int)d->front_stencil_state.compare_op,
-            (int)d->back_stencil_state.compare_op, (int)d->front_stencil_state.fail_op, (int)d->front_stencil_state.pass_op, (int)d->front_stencil_state.depth_fail_op,
-            (int)d->back_stencil_state.fail_op, (int)d->back_stencil_state.pass_op, (int)d->back_stencil_state.depth_fail_op, d->compare_mask, d->write_mask,
-            p->target_info.has_depth_stencil_target, (int)p->target_info.depth_stencil_format, targets);
+    if (pipeline && shaderSwitchesOn) {
+        const Uint64 fsHash = shaderHash(p->fragment_shader);
+        const int flags = (listed("APS5_SDLGPU_SKIP_FS", fsHash) ? 1 : 0) | (listed("APS5_SDLGPU_NEAREST_FS", fsHash) ? 2 : 0);
+        if (flags) {
+            pipelineFlags[__atomic_fetch_add(&pipelineFlagNext, 1, __ATOMIC_RELAXED) % (int)SDL_arraysize(pipelineFlags)] = (PipelineFlags){(void *)(uintptr_t)pipeline, flags};
+            fprintf(stderr, "[sdlgpu] pipeline %p (fs %016llx): %s%s\n", (void *)(uintptr_t)pipeline, (unsigned long long)fsHash, flags & 1 ? "skipped " : "", flags & 2 ? "nearest samplers" : "");
+        }
+    }
+    if (tracing) {
+        const SDL_GPUDepthStencilState *d = &p->depth_stencil_state;
+        char targets[256] = "";
+        for (Uint32 i = 0; i < p->target_info.num_color_targets && i < 4; ++i) {
+            const SDL_GPUColorTargetDescription *c = &p->target_info.color_target_descriptions[i];
+            const SDL_GPUColorTargetBlendState *b = &c->blend_state;
+            char one[64];
+            snprintf(one, sizeof(one), " c%u fmt %d blend %d %d/%d/%d %d/%d/%d mask %s0x%x", i, (int)c->format, b->enable_blend, b->src_color_blendfactor, b->dst_color_blendfactor,
+                     b->color_blend_op, b->src_alpha_blendfactor, b->dst_alpha_blendfactor, b->alpha_blend_op, b->enable_color_write_mask ? "" : "(off)", b->color_write_mask);
+            strncat(targets, one, sizeof(targets) - strlen(targets) - 1);
+        }
+        fprintf(stderr, "[sdlgpu] pipeline %p: vs %016llx fs %016llx prim %d cull %d depth test %d write %d cmp %d | stencil %d cmp %d/%d ops f(%d %d %d) b(%d %d %d) masks %02x/%02x | ds %d fmt %d |%s\n",
+                (void *)(uintptr_t)pipeline, (unsigned long long)shaderHash(p->vertex_shader), (unsigned long long)shaderHash(p->fragment_shader), (int)p->primitive_type,
+                (int)p->rasterizer_state.cull_mode, d->enable_depth_test, d->enable_depth_write, (int)d->compare_op, d->enable_stencil_test, (int)d->front_stencil_state.compare_op,
+                (int)d->back_stencil_state.compare_op, (int)d->front_stencil_state.fail_op, (int)d->front_stencil_state.pass_op, (int)d->front_stencil_state.depth_fail_op,
+                (int)d->back_stencil_state.fail_op, (int)d->back_stencil_state.pass_op, (int)d->back_stencil_state.depth_fail_op, d->compare_mask, d->write_mask,
+                p->target_info.has_depth_stencil_target, (int)p->target_info.depth_stencil_format, targets);
+    }
     return pipeline;
+}
+
+static uint64_t L_ReleaseGraphicsPipeline(uint64_t a0, uint64_t a1)
+{
+    void *pipeline = (void *)(uintptr_t)a1;
+    if (!pipeline) return 0;
+    if (pipelineCacheOn) {
+        SDL_LockMutex(cacheLock);
+        for (int i = 0; i < pipelineCacheCount; ++i) {
+            if (pipelineCache[i].pipeline == pipeline) {
+                ++pipelineReleasesKept;
+                SDL_UnlockMutex(cacheLock);
+                return 0;
+            }
+        }
+        SDL_UnlockMutex(cacheLock);
+    }
+    return A_ReleaseGraphicsPipeline(a0, a1);
 }
 // Render targets with mip levels: the title draws (or copies) level 0 and samples lower levels for its
 // blurred backgrounds -> the chain is rebuilt after each pass that drew level 0 (APS5_SDLGPU_NO_TARGET_MIPS=1 off).
@@ -1082,7 +1459,7 @@ static uint64_t L_BeginRenderPass(uint64_t a0, uint64_t a1, uint64_t a2, uint64_
     // title draws parts of targets it opened with DONT_CARE and samples them later); on a tiler like
     // Adreno DONT_CARE leaves garbage tiles. -> LOAD / STORE. APS5_SDLGPU_KEEP_DONT_CARE=1 keeps them.
     static int keep = -1;
-    if (keep < 0) keep = getenv("APS5_SDLGPU_KEEP_DONT_CARE") != NULL;
+    if (keep < 0) keep = envFlagEnabled("APS5_SDLGPU_KEEP_DONT_CARE");
     {
         SDL_GPUColorTargetInfo colors[8];
         const Uint32 n = (Uint32)a2 < 8 ? (Uint32)a2 : 8;
@@ -1120,9 +1497,14 @@ static uint64_t L_MapTransferBuffer(uint64_t a0, uint64_t a1, uint64_t a2)
 
 static uint64_t L_Blit(uint64_t a0, uint64_t a1)
 {
+    if (!a0 || !a1) return 0;
+    static int keepBlit = -1;
+    if (keepBlit < 0) keepBlit = envFlagEnabled("APS5_SDLGPU_KEEP_DONT_CARE");
     SDL_GPUBlitInfo info = *(const SDL_GPUBlitInfo *)(uintptr_t)a1;
+    // Android tears down SurfaceView on exit; skip blits targeting a NULL swapchain texture.
+    if (!info.source.texture || !info.destination.texture) return 0;
     if (!cycleWrites) info.cycle = false;
-    if (info.load_op == SDL_GPU_LOADOP_DONT_CARE && !getenv("APS5_SDLGPU_KEEP_DONT_CARE")) info.load_op = SDL_GPU_LOADOP_LOAD;
+    if (info.load_op == SDL_GPU_LOADOP_DONT_CARE && !keepBlit) info.load_op = SDL_GPU_LOADOP_LOAD;
     return A_Blit(a0, (uint64_t)(uintptr_t)&info);
 }
 
@@ -1228,12 +1610,15 @@ static void zeroTexture(SDL_GPURenderer *renderer, SDL_GPUTexture *texture, cons
         }
     }
     if (!target) real.EndCopyPass(cb);
-    // Wait until it is done: a texture still in use when the title first writes it with cycle=true
-    // would be cycled to a fresh (unzeroed) internal image.
-    SDL_GPUFence *fence = real.SubmitAndAcquireFence(cb);
-    if (fence) {
-        real.WaitForFences(renderer, true, &fence, 1);
-        real.ReleaseFence(renderer, fence);
+    // Only wait synchronously when cycleWrites is active or clearing via the shared zeroBuffer.
+    if (target && !cycleWrites) {
+        real.Submit(cb);
+    } else {
+        SDL_GPUFence *fence = real.SubmitAndAcquireFence(cb);
+        if (fence) {
+            real.WaitForFences(renderer, true, &fence, 1);
+            real.ReleaseFence(renderer, fence);
+        }
     }
 }
 
@@ -1271,7 +1656,7 @@ static uint64_t L_CreateTexture(uint64_t a0, uint64_t a1)
 static void installOverrides(SDL_GPUDevice *device)
 {
     const char *size = getenv("APS5_SDLGPU_CANVAS");  // WxH of the title's canvas; 0 = no letterbox
-    if (size && sscanf(size, "%ux%u", &canvasW, &canvasH) != 2) canvasW = canvasH = 0;
+    if (size && *size && sscanf(size, "%ux%u", &canvasW, &canvasH) != 2) canvasW = canvasH = 0;
     waitEachSubmit = getenv("APS5_SDLGPU_WAIT_EACH_SUBMIT") != NULL;
     if (waitEachSubmit) {
         tracing = true;
@@ -1302,25 +1687,30 @@ static void installOverrides(SDL_GPUDevice *device)
     targetMipsOn = getenv("APS5_SDLGPU_TARGET_MIPS") != NULL;
     v = getenv("APS5_SDLGPU_UPLOADED_LOD0");
     const bool lod0 = v && *v == '1';
-    const bool shaderSwitches = getenv("APS5_SDLGPU_SKIP_FS") || getenv("APS5_SDLGPU_NEAREST_FS");
+    const char *pcacheEnv = getenv("APS5_SDLGPU_PIPELINE_CACHE");
+    pipelineCacheOn = !(pcacheEnv && strcmp(pcacheEnv, "0") == 0);
+    if (!cacheLock) cacheLock = SDL_CreateMutex();
+    shaderSwitchesOn = getenv("APS5_SDLGPU_SKIP_FS") || getenv("APS5_SDLGPU_NEAREST_FS");
     if (!mipLock) mipLock = SDL_CreateMutex();
     if (targetMipsOn) device->EndRenderPass = (void *)L_EndRenderPass;  // experiment (washes images out)
     if (tracing || targetMipsOn) device->CopyTextureToTexture = (void *)L_CopyTextureToTexture;
-    if (tracing || shaderSwitches) {
+    if (pipelineCacheOn || tracing || shaderSwitchesOn) {
         device->CreateShader = (void *)L_CreateShader;
+        device->ReleaseShader = (void *)L_ReleaseShader;
         device->CreateGraphicsPipeline = (void *)L_CreateGraphicsPipeline;
+        device->ReleaseGraphicsPipeline = (void *)L_ReleaseGraphicsPipeline;
     }
     if (tracing) {
         device->SetViewport = (void *)L_SetViewport;
         device->SetScissor = (void *)L_SetScissor;
         device->GenerateMipmaps = (void *)L_GenerateMipmaps;
     }
-    if (shaderSwitches) {
+    if (shaderSwitchesOn) {
         device->BindGraphicsPipeline = (void *)L_BindGraphicsPipeline;
         device->DrawIndexedPrimitives = (void *)L_DrawIndexedPrimitives;
         device->DrawPrimitives = (void *)L_DrawPrimitives;
     }
-    if (shaderSwitches || lod0) {
+    if (shaderSwitchesOn || lod0) {
         device->CreateSampler = (void *)L_CreateSampler;
         device->BindFragmentSamplers = (void *)L_BindFragmentSamplers;
         device->BindVertexSamplers = (void *)L_BindVertexSamplers;
@@ -1355,6 +1745,7 @@ EXPORT SDL_GPUDevice *Aps5SdlGpu_CreateDevice(bool debugMode, bool preferLowPowe
         return NULL;
     }
     real = *device;
+    Aps5SdlGpu_InitVulkanPipelineCache(real.driverData, shaderDir);
     installAdapters(device);
     installOverrides(device);
     // The title asks for PSSL; CreateShader turns it into SPIR-V.

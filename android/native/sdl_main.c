@@ -1,9 +1,14 @@
 // SDL_main для APK: открывает Vulkan через libadrenotools со своим Turnip, настраивает окружение
 // (как run-pvz.sh) и запускает x86-64 app.elf во встроенном box64 в этом же процессе.
 // Аргументы от GameActivity: <путь к app.elf> <nativeLibraryDir> <filesDir>.
+#ifndef _GNU_SOURCE
+#define _GNU_SOURCE
+#endif
 #include <adrenotools/driver.h>
 #include <android/log.h>
+#define LOG(prio, ...) __android_log_print(prio, "AnyPS5", __VA_ARGS__)
 #include <dirent.h>
+#include <sched.h>
 #include <signal.h>
 #include <sys/syscall.h>
 #include <sys/uio.h>
@@ -65,18 +70,22 @@ static mouse_publish_fn mouse_publish(void) {
     return publish;
 }
 
-JNIEXPORT void JNICALL Java_org_anyps5_android_GameActivity_nativeTouchMouse(JNIEnv *env, jclass cls, jint dx, jint dy, jint button, jboolean pressed) {
-    (void)env;
-    (void)cls;
-    const mouse_publish_fn publish = mouse_publish();
-    if (publish == NULL) return;
-    // На Android мышь сначала не подключена (игре хватает геймпада): первое касание её подключает.
+static void ensure_mouse_connected(mouse_publish_fn publish) {
     static bool connected;
     if (!connected) {
         const struct aps5_mouse_event connect = {.connection_change = true, .connected = true};
         publish(&connect);
         connected = true;
     }
+}
+
+JNIEXPORT void JNICALL Java_org_anyps5_android_GameActivity_nativeTouchMouse(JNIEnv *env, jclass cls, jint dx, jint dy, jint button, jboolean pressed) {
+    (void)env;
+    (void)cls;
+    const mouse_publish_fn publish = mouse_publish();
+    if (publish == NULL) return;
+    // На Android мышь сначала не подключена (игре хватает геймпада): первое касание её подключает.
+    ensure_mouse_connected(publish);
     const struct aps5_mouse_event event = {.x = dx, .y = dy, .button = (uint32_t)button, .pressed = pressed, .connected = true};
     publish(&event);
 }
@@ -285,8 +294,6 @@ static void *autopilot(void *arg) {
 extern int box64_main(int argc, const char **argv, char **env);
 extern char **environ;
 
-#define LOG(prio, ...) __android_log_print(prio, "AnyPS5", __VA_ARGS__)
-
 static void setdefault(const char *name, const char *value) { setenv(name, value, 0); }
 
 // Драйвер Vulkan (выбор в лаунчере, launcher.env):
@@ -384,6 +391,7 @@ static void diag_report(double seconds) {
 // срезов — сводка [diag] (APS5_DIAG=0 отключает).
 static void *watchdog(void *arg) {
     (void)arg;
+    pthread_setname_np(pthread_self(), "aps5-watchdog");
     FILE *out = fopen("watch.log", "w");
     if (out == NULL) return NULL;
     const char *diag_env = getenv("APS5_DIAG");
@@ -468,6 +476,19 @@ JNIEXPORT void JNICALL Java_org_anyps5_android_GameActivity_nativeSaveDynacache(
     pthread_cond_signal(&dynacache_cond);
     pthread_mutex_unlock(&dynacache_mutex);
 }
+
+JNIEXPORT jfloat JNICALL Java_org_anyps5_android_GameActivity_nativeCurrentFps(JNIEnv *env, jclass cls) {
+    (void)env;
+    (void)cls;
+    typedef float (*GetFpsFn)(void);
+    static GetFpsFn get_fps = NULL;
+    if (get_fps == NULL) {
+        void *h = dlopen("libaps5sdlgpu.so", RTLD_NOLOAD | RTLD_LAZY);
+        if (h != NULL) get_fps = (GetFpsFn)dlsym(h, "Aps5SdlGpu_GetFps");
+        if (get_fps == NULL) get_fps = (GetFpsFn)dlsym(RTLD_DEFAULT, "Aps5SdlGpu_GetFps");
+    }
+    return get_fps != NULL ? (jfloat)get_fps() : -1.0f;
+}
 // Автозахват кадров (APS5_AUTODUMP=<строка лога>, нужен и APS5_DUMP_TRIGGER=<файл>): поток читает свой
 // box64.log, и когда в нём впервые появляется эта строка (например "pass 805000b4" — проходы боя Mewgenics),
 // через 5 с создаёт файл-триггер на 0,3 с (VulkanDevice сохраняет кадры, пока файл есть), и так
@@ -506,23 +527,35 @@ static uintptr_t sample_ring[SAMPLE_RING];
 static uintptr_t sample_caller[SAMPLE_RING];
 static volatile unsigned sample_head;
 static pid_t sample_tid;
+static pid_t sample_self_tid;
 static const char *sample_prefix;
 
-// Потоки процесса, чьё имя начинается с sample_prefix (не больше max).
+// Потоки процесса, чьё имя начинается с sample_prefix (не больше max),
+// hoặc tất cả luồng tính toán khi sample_prefix == "all".
 static int sample_threads(pid_t *tids, int max) {
     DIR *dir = opendir("/proc/self/task");
     if (dir == NULL) return 0;
     int count = 0;
+    const bool sample_all = strcmp(sample_prefix, "all") == 0;
     struct dirent *entry;
     while (count < max && (entry = readdir(dir)) != NULL) {
         if (entry->d_name[0] < '0' || entry->d_name[0] > '9') continue;
+        const pid_t tid = (pid_t)atoi(entry->d_name);
+        if (tid == sample_self_tid) continue;
         char path[64], name[32] = "";
         snprintf(path, sizeof(path), "/proc/self/task/%s/comm", entry->d_name);
         FILE *comm = fopen(path, "r");
         if (comm == NULL) continue;
         if (fgets(name, sizeof(name), comm) == NULL) name[0] = '\0';
         fclose(comm);
-        if (strncmp(name, sample_prefix, strlen(sample_prefix)) == 0) tids[count++] = (pid_t)atoi(entry->d_name);
+        name[strcspn(name, "\n")] = '\0';
+        if (sample_all) {
+            // Skip internal telemetry/helper threads so profiles reflect game and driver work.
+            if (strncmp(name, "aps5-", 5) == 0 || strncmp(name, "binder:", 7) == 0) continue;
+            tids[count++] = tid;
+        } else if (strncmp(name, sample_prefix, strlen(sample_prefix)) == 0) {
+            tids[count++] = tid;
+        }
     }
     closedir(dir);
     return count;
@@ -669,6 +702,8 @@ static void sample_write_total(sample_table *samples, sample_table *callers, int
 
 static void *sampler(void *arg) {
     (void)arg;
+    sample_self_tid = gettid();
+    pthread_setname_np(pthread_self(), "aps5-sampler");
     FILE *out = fopen("sample.log", "w");
     if (out == NULL) return NULL;
     struct sigaction action;
@@ -693,7 +728,7 @@ static void *sampler(void *arg) {
         int threads = 1;
         tids[0] = sample_tid;
         if (sample_prefix != NULL) threads = sample_threads(tids, 64);
-        for (int i = 0; i < 2500; ++i) {
+        for (int i = 0; i < 500; ++i) {
             // Только работающие потоки (R в /proc/self/task/N/stat): ждущие показывали бы ожидание в
             // libc и прятали поток, который действительно занимает ядро.
             for (int k = 0; k < threads; ++k) {
@@ -702,7 +737,7 @@ static void *sampler(void *arg) {
                 syscall(SYS_tgkill, getpid(), tid, SIGRTMIN + 18);
                 break;
             }
-            usleep(2000);
+            usleep(10000);
         }
         unsigned head = __atomic_load_n(&sample_head, __ATOMIC_RELAXED);
         int used = 0, usedCallers = 0; unsigned total = 0, totalCallers = 0;
@@ -793,14 +828,13 @@ static uint64_t adpf_runtime(pid_t tid) {
     return runtime;
 }
 
-// Ключевые потоки: по одному на имя, для "app.elf" — с наибольшим временем (главный поток игры).
+// Key threads for ADPF hints: top busy app.elf threads plus GPU/render threads.
 static int adpf_threads(pid_t *tids, int max) {
-    static const char *const names[] = {"UnityGfxDe", "agc-queue-worke", "agc-draw-record", "agc-presenter"};
+    static const char *const names[] = {"mali-", "RenderThread", "UnityGfxDe", "agc-queue-worke", "agc-draw-record", "agc-presenter"};
     DIR *dir = opendir("/proc/self/task");
     if (dir == NULL) return 0;
     int count = 0;
-    pid_t main_tid = 0;
-    uint64_t main_runtime = 0;
+    struct { pid_t tid; uint64_t rt; } busy_elf[4] = {{0, 0}, {0, 0}, {0, 0}, {0, 0}};
     struct dirent *entry;
     while ((entry = readdir(dir)) != NULL) {
         if (entry->d_name[0] < '0' || entry->d_name[0] > '9') continue;
@@ -814,20 +848,30 @@ static int adpf_threads(pid_t *tids, int max) {
         name[strcspn(name, "\n")] = '\0';
         if (strcmp(name, "app.elf") == 0) {
             const uint64_t runtime = adpf_runtime(tid);
-            if (runtime > main_runtime) { main_runtime = runtime; main_tid = tid; }
+            for (int slot = 0; slot < 4; ++slot) {
+                if (runtime > busy_elf[slot].rt) {
+                    for (int move = 3; move > slot; --move) busy_elf[move] = busy_elf[move - 1];
+                    busy_elf[slot].tid = tid;
+                    busy_elf[slot].rt = runtime;
+                    break;
+                }
+            }
             continue;
         }
         for (unsigned i = 0; i < sizeof(names) / sizeof(names[0]); ++i) {
-            if (count < max - 1 && strncmp(name, names[i], strlen(names[i])) == 0) { tids[count++] = tid; break; }
+            if (count < max && strncmp(name, names[i], strlen(names[i])) == 0) { tids[count++] = tid; break; }
         }
     }
     closedir(dir);
-    if (main_tid != 0) tids[count++] = main_tid;
+    for (int slot = 0; slot < 4 && count < max; ++slot) {
+        if (busy_elf[slot].tid != 0) tids[count++] = busy_elf[slot].tid;
+    }
     return count;
 }
 
 static void *adpf_thread(void *arg) {
     (void)arg;
+    pthread_setname_np(pthread_self(), "aps5-adpf");
     void *android = dlopen("libandroid.so", RTLD_NOW);
     adpf_manager_fn get_manager = android ? (adpf_manager_fn)dlsym(android, "APerformanceHint_getManager") : NULL;
     adpf_create_fn create = android ? (adpf_create_fn)dlsym(android, "APerformanceHint_createSession") : NULL;
@@ -842,20 +886,20 @@ static void *adpf_thread(void *arg) {
     }
     const int64_t window_ns = 50000000, target_ns = window_ns * 3 / 4;
     void *session = NULL;
-    pid_t tids[8];
+    pid_t tids[12];
     int count = 0;
-    uint64_t last[8] = {0};
-    sleep(20); // потоки игры и драйвера появляются после старта
+    uint64_t last[12] = {0};
+    sleep(20);
     for (unsigned tick = 0;; ++tick) {
-        if (tick % 100 == 0) { // раз в 5 с: потоки могли смениться
-            pid_t fresh[8];
-            const int found = adpf_threads(fresh, 8);
+        if (tick % 100 == 0) {
+            pid_t fresh[12];
+            const int found = adpf_threads(fresh, 12);
             const int changed = found != count || memcmp(fresh, tids, sizeof(pid_t) * (size_t)found) != 0;
             if (found > 0 && changed) {
                 if (session != NULL && set_threads != NULL && set_threads(session, fresh, (size_t)found) == 0) {
                 } else {
                     if (session != NULL && close_session != NULL) close_session(session);
-                    int32_t ids[8];
+                    int32_t ids[12];
                     for (int i = 0; i < found; ++i) ids[i] = fresh[i];
                     session = create(manager, ids, (size_t)found, target_ns);
                 }
@@ -863,6 +907,10 @@ static void *adpf_thread(void *arg) {
                 count = found;
                 for (int i = 0; i < count; ++i) last[i] = adpf_runtime(tids[i]);
                 fprintf(stderr, "[adpf] session %s over %d threads, target %lld ms per %lld ms\n", session ? "on" : "FAILED", count, (long long)(target_ns / 1000000), (long long)(window_ns / 1000000));
+                if (session == NULL) {
+                    fprintf(stderr, "[adpf] stopping ADPF worker (unsupported or blocked by ROM policy)\n");
+                    return NULL;
+                }
             }
         }
         usleep((useconds_t)(window_ns / 1000));
@@ -875,6 +923,82 @@ static void *adpf_thread(void *arg) {
             if (used > busiest) busiest = used;
         }
         if (busiest > 0) report(session, busiest);
+    }
+    return NULL;
+}
+
+// Keep only the top 3 busiest app.elf threads on Cortex-A78 big cores (CPU 4-7) without crowding workers/drivers.
+static void *affinity_thread(void *arg) {
+    (void)arg;
+    pthread_setname_np(pthread_self(), "aps5-affinity");
+    const long ncpus = sysconf(_SC_NPROCESSORS_CONF);
+    if (ncpus < 8) {
+        fprintf(stderr, "[affinity] skipping (cpus=%ld < 8)\n", ncpus);
+        return NULL;
+    }
+    cpu_set_t allowed;
+    CPU_ZERO(&allowed);
+    if (sched_getaffinity(0, sizeof(allowed), &allowed) != 0) return NULL;
+    cpu_set_t big_cores;
+    CPU_ZERO(&big_cores);
+    int big_count = 0;
+    for (int cpu = 4; cpu < 8; ++cpu) {
+        if (CPU_ISSET(cpu, &allowed)) {
+            CPU_SET(cpu, &big_cores);
+            ++big_count;
+        }
+    }
+    if (big_count == 0) {
+        fprintf(stderr, "[affinity] skipping (CPUs 4-7 unavailable in cpuset)\n");
+        return NULL;
+    }
+    pid_t pinned[3] = {0, 0, 0};
+    for (;;) {
+        struct { pid_t tid; uint64_t rt; } top[3] = {{0, 0}, {0, 0}, {0, 0}};
+        DIR *dir = opendir("/proc/self/task");
+        if (dir != NULL) {
+            struct dirent *entry;
+            while ((entry = readdir(dir)) != NULL) {
+                if (entry->d_name[0] < '0' || entry->d_name[0] > '9') continue;
+                const pid_t tid = (pid_t)atoi(entry->d_name);
+                char path[64], name[32] = "";
+                snprintf(path, sizeof(path), "/proc/self/task/%d/comm", (int)tid);
+                FILE *comm = fopen(path, "r");
+                if (comm == NULL) continue;
+                if (fgets(name, sizeof(name), comm) == NULL) name[0] = '\0';
+                fclose(comm);
+                name[strcspn(name, "\n")] = '\0';
+                if (strcmp(name, "app.elf") != 0) continue;
+                const uint64_t rt = adpf_runtime(tid);
+                for (int slot = 0; slot < 3; ++slot) {
+                    if (rt > top[slot].rt) {
+                        for (int move = 2; move > slot; --move) top[move] = top[move - 1];
+                        top[slot].tid = tid;
+                        top[slot].rt = rt;
+                        break;
+                    }
+                }
+            }
+            closedir(dir);
+        }
+        for (int old_i = 0; old_i < 3; ++old_i) {
+            if (pinned[old_i] == 0) continue;
+            bool still_top = false;
+            for (int new_i = 0; new_i < 3; ++new_i) {
+                if (top[new_i].tid == pinned[old_i]) { still_top = true; break; }
+            }
+            if (!still_top) sched_setaffinity(pinned[old_i], sizeof(allowed), &allowed);
+        }
+        bool changed = false;
+        for (int i = 0; i < 3; ++i) {
+            if (top[i].tid != pinned[i]) changed = true;
+            pinned[i] = top[i].tid;
+            if (top[i].tid != 0) sched_setaffinity(top[i].tid, sizeof(big_cores), &big_cores);
+        }
+        if (changed && pinned[0] != 0) {
+            fprintf(stderr, "[affinity] top app.elf threads (%d,%d,%d) on CPU 4-7\n", (int)pinned[0], (int)pinned[1], (int)pinned[2]);
+        }
+        sleep(3);
     }
     return NULL;
 }
@@ -1006,6 +1130,11 @@ int SDL_main(int argc, char **argv) {
         pthread_t thread;
         if (pthread_create(&thread, NULL, adpf_thread, NULL) == 0) pthread_detach(thread);
     }
+    const char *affinity = getenv("APS5_CPU_AFFINITY");
+    if (affinity != NULL && affinity[0] != '\0' && strcmp(affinity, "0") != 0) {
+        pthread_t thread;
+        if (pthread_create(&thread, NULL, affinity_thread, NULL) == 0) pthread_detach(thread);
+    }
     const char *sample = getenv("APS5_SAMPLE");
     if (sample != NULL && sample[0] != '\0' && strcmp(sample, "0") != 0) {
         sample_tid = gettid();
@@ -1018,14 +1147,16 @@ int SDL_main(int argc, char **argv) {
     snprintf(adrenotools_tmp, sizeof(adrenotools_tmp), "%s/adrenotools-tmp", argv[3]);
     void *vulkan = open_vulkan(native_dir, adrenotools_tmp);
     if (vulkan == NULL) return 6;
-    // GPU на максимальной частоте (KGSL, без root): работа приходит рывками, и штатный регулятор
-    // держал 525 МГц из 1100 — кадр ждал GPU. На титульнике 56-59 -> ровные 60 FPS. APS5_GPU_TURBO=0 — выкл.
-    // Выкл. по умолчанию: на батарее максимальная частота греет телефон, и прошивка всё равно режет
-    // частоты. Скорость берём уменьшением работы. APS5_GPU_TURBO=1 — включить.
+    const char *driver = getenv("APS5_GPU_DRIVER");
+    const bool using_system_gpu = getenv("APS5_SYSTEM_VULKAN") != NULL || (driver != NULL && strcmp(driver, "system") == 0);
     const char *turbo = getenv("APS5_GPU_TURBO");
     if (turbo != NULL && strcmp(turbo, "1") == 0) {
-        adrenotools_set_turbo(true);
-        LOG(ANDROID_LOG_INFO, "GPU turbo on");
+        if (using_system_gpu) {
+            fprintf(stderr, "[gpu] skipping KGSL GPU turbo on system Vulkan driver\n");
+        } else {
+            adrenotools_set_turbo(true);
+            LOG(ANDROID_LOG_INFO, "GPU turbo on");
+        }
     }
     char handle[32];
     snprintf(handle, sizeof(handle), "0x%llx", (unsigned long long)(unsigned long)vulkan);

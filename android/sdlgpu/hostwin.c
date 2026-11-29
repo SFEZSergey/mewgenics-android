@@ -4,8 +4,10 @@
 // is released first (one swapchain per ANativeWindow).
 #include <android/native_window.h>
 #include <dlfcn.h>
+#include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <string.h>
 #include <unistd.h>
 #define VK_USE_PLATFORM_ANDROID_KHR 1
 #include <vulkan/vulkan.h>
@@ -53,12 +55,47 @@ static ANativeWindow *nativeWindow(void)
     return info(window, &wm) ? wm.info.android.window : NULL;
 }
 
+static int parseOutputMaxRows(void)
+{
+    const char *value = getenv("APS5_OUTPUT_RES");
+    if (!value || !*value || strcmp(value, "auto") == 0) return 1080;
+    if (strcmp(value, "native") == 0) return 0;
+    const long rows = strtol(value, NULL, 10);
+    return (rows >= 240 && rows <= 4320) ? (int)rows : 1080;
+}
+
+static void targetWindowSize(ANativeWindow *window, int *outW, int *outH, int *origOutW, int *origOutH)
+{
+    static ANativeWindow *cachedWindow = NULL;
+    static int cachedOrigW = 0, cachedOrigH = 0;
+    if (window != cachedWindow || cachedOrigW <= 0 || cachedOrigH <= 0) {
+        cachedWindow = window;
+        cachedOrigW = ANativeWindow_getWidth(window);
+        cachedOrigH = ANativeWindow_getHeight(window);
+    }
+    int w = cachedOrigW, h = cachedOrigH;
+    const int maxRows = parseOutputMaxRows();
+    if (w > 0 && h > 0 && maxRows > 0) {
+        const int shorter = w < h ? w : h;
+        if (shorter > maxRows) {
+            const double scale = (double)maxRows / (double)shorter;
+            w = (int)lround((double)w * scale / 2.0) * 2;
+            h = (int)lround((double)h * scale / 2.0) * 2;
+            if (w < 2) w = 2;
+            if (h < 2) h = 2;
+        }
+    }
+    if (outW) *outW = w;
+    if (outH) *outH = h;
+    if (origOutW) *origOutW = cachedOrigW;
+    if (origOutH) *origOutH = cachedOrigH;
+}
+
 bool Aps5HostWindowSize(int *w, int *h)
 {
     ANativeWindow *window = nativeWindow();
     if (!window) return false;
-    if (w) *w = ANativeWindow_getWidth(window);
-    if (h) *h = ANativeWindow_getHeight(window);
+    targetWindowSize(window, w, h, NULL, NULL);
     return true;
 }
 
@@ -75,6 +112,12 @@ bool Aps5HostCreateSurface(void *instance, void *instanceProc, const void *alloc
         fprintf(stderr, "[sdlgpu] no Android window for the swapchain\n");
         return false;
     }
+    int targetW = 0, targetH = 0, origW = 0, origH = 0;
+    targetWindowSize(window, &targetW, &targetH, &origW, &origH);
+    if (targetW > 0 && targetH > 0 && (targetW != origW || targetH != origH)) {
+        const int rc = ANativeWindow_setBuffersGeometry(window, targetW, targetH, 0);
+        fprintf(stderr, "[sdlgpu] setBuffersGeometry %dx%d -> %dx%d rc=%d\n", origW, origH, targetW, targetH, rc);
+    }
     // The AGC presenter (VideoOut attaches the window at its start) gives up its swapchain.
     void *agc = dlopen("libSceAgcDriver.so", RTLD_NOW | RTLD_NOLOAD);
     void (*release)(void *) = agc ? (void (*)(void *))dlsym(agc, "AgcDriverReleaseWindow_nid_postfix") : NULL;
@@ -84,6 +127,6 @@ bool Aps5HostCreateSurface(void *instance, void *instanceProc, const void *alloc
     VkAndroidSurfaceCreateInfoKHR info = {VK_STRUCTURE_TYPE_ANDROID_SURFACE_CREATE_INFO_KHR};
     info.window = window;
     const VkResult result = create((VkInstance)instance, &info, (const VkAllocationCallbacks *)allocator, (VkSurfaceKHR *)surface);
-    fprintf(stderr, "[sdlgpu] Android surface %dx%d: VkResult %d\n", ANativeWindow_getWidth(window), ANativeWindow_getHeight(window), (int)result);
+    fprintf(stderr, "[sdlgpu] Android surface %dx%d (buffer %dx%d): VkResult %d\n", targetW, targetH, ANativeWindow_getWidth(window), ANativeWindow_getHeight(window), (int)result);
     return result == VK_SUCCESS;
 }

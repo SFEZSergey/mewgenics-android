@@ -22,11 +22,22 @@ public final class GameActivity extends SDLActivity {
     static native void nativeTextInputDone(String text);
     // Сохранить кэш трансляции box64 (в фоне, отдельным потоком libmain); реализовано в libmain.
     static native void nativeSaveDynacache();
+    // Текущий FPS из libaps5sdlgpu.so (через libmain); возвращает < 0, если ещё не готов.
+    static native float nativeCurrentFps();
 
     private final android.os.Handler textPoll = new android.os.Handler(android.os.Looper.getMainLooper());
     private android.app.AlertDialog textDialog;
+    private android.widget.TextView fpsText;
+    private TouchControlsView touchControls;
     private final Runnable pollText = new Runnable() { @Override public void run() {
         try {
+            if (fpsText != null && fpsText.getVisibility() == View.VISIBLE) {
+                final float fps = nativeCurrentFps();
+                if (fps >= 0.0f) {
+                    fpsText.setText(String.format(java.util.Locale.US, "%.1f FPS", fps));
+                    fpsText.setTextColor(fps >= 45.0f ? 0xff7dff9b : (fps >= 25.0f ? 0xffffe066 : 0xffff7070));
+                }
+            }
             if (textDialog != null && !nativeTextInputPending()) {
                 // Игра прервала ввод.
                 textDialog.dismiss();
@@ -70,7 +81,50 @@ public final class GameActivity extends SDLActivity {
         // Сенсорное управление поверх поверхности SDL (касания мимо элементов уходят в игру).
         if (mLayout != null) {
             mLayout.setMotionEventSplittingEnabled(true);
-            mLayout.addView(new TouchControlsView(this), new ViewGroup.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
+            touchControls = new TouchControlsView(this);
+            mLayout.addView(touchControls, new ViewGroup.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
+
+            final float dp = getResources().getDisplayMetrics().density;
+            final android.widget.FrameLayout overlay = new android.widget.FrameLayout(this);
+            overlay.setClickable(false);
+            overlay.setFocusable(false);
+
+            fpsText = new android.widget.TextView(this);
+            fpsText.setText("-- FPS");
+            fpsText.setTextColor(0xffffffff);
+            fpsText.setTextSize(12);
+            fpsText.setTypeface(android.graphics.Typeface.MONOSPACE, android.graphics.Typeface.BOLD);
+            fpsText.setBackgroundColor(0x99000000);
+            fpsText.setPadding((int)(8 * dp), (int)(4 * dp), (int)(8 * dp), (int)(4 * dp));
+            fpsText.setClickable(false);
+            fpsText.setFocusable(false);
+            fpsText.setVisibility(getSharedPreferences("MainActivity", MODE_PRIVATE).getBoolean("show_fps", false) ? View.VISIBLE : View.GONE);
+            final android.widget.FrameLayout.LayoutParams fpsLp = new android.widget.FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT,
+                android.view.Gravity.TOP | android.view.Gravity.START);
+            fpsLp.leftMargin = (int)(16 * dp);
+            fpsLp.topMargin = (int)(12 * dp);
+            overlay.addView(fpsText, fpsLp);
+
+            final android.widget.TextView menuBtn = new android.widget.TextView(this);
+            menuBtn.setText("≡");
+            menuBtn.setTextColor(0xccffffff);
+            menuBtn.setTextSize(16);
+            menuBtn.setTypeface(android.graphics.Typeface.DEFAULT_BOLD);
+            menuBtn.setBackgroundColor(0x66000000);
+            menuBtn.setPadding((int)(11 * dp), (int)(4 * dp), (int)(11 * dp), (int)(4 * dp));
+            menuBtn.setFocusable(false);
+            menuBtn.setOnClickListener(new View.OnClickListener() {
+                @Override public void onClick(View v) { showQuickMenu(); }
+            });
+            final android.widget.FrameLayout.LayoutParams menuLp = new android.widget.FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT,
+                android.view.Gravity.TOP | android.view.Gravity.END);
+            menuLp.rightMargin = (int)(16 * dp);
+            menuLp.topMargin = (int)(12 * dp);
+            overlay.addView(menuBtn, menuLp);
+
+            mLayout.addView(overlay, new ViewGroup.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
         }
     }
 
@@ -97,9 +151,123 @@ public final class GameActivity extends SDLActivity {
 
     @Override protected void onResume() {
         super.onResume();
+        if (touchControls != null) touchControls.reloadFromPrefs();
+        if (fpsText != null) {
+            fpsText.setVisibility(getSharedPreferences("MainActivity", MODE_PRIVATE).getBoolean("show_fps", false) ? View.VISIBLE : View.GONE);
+        }
         protectBackground();
         textPoll.removeCallbacks(pollText);
         textPoll.postDelayed(pollText, 500);
+    }
+
+    private void showQuickMenu() {
+        final float dp = getResources().getDisplayMetrics().density;
+        final android.content.SharedPreferences mainPrefs = getSharedPreferences("MainActivity", MODE_PRIVATE);
+        final android.widget.LinearLayout list = new android.widget.LinearLayout(this);
+        list.setOrientation(android.widget.LinearLayout.VERTICAL);
+        list.setPadding((int)(18 * dp), (int)(10 * dp), (int)(18 * dp), (int)(6 * dp));
+
+        final android.widget.CheckBox fpsBox = new android.widget.CheckBox(this);
+        fpsBox.setText("Show FPS counter");
+        fpsBox.setChecked(mainPrefs.getBoolean("show_fps", false));
+        fpsBox.setOnCheckedChangeListener(new android.widget.CompoundButton.OnCheckedChangeListener() {
+            @Override public void onCheckedChanged(android.widget.CompoundButton b, boolean on) {
+                mainPrefs.edit().putBoolean("show_fps", on).apply();
+                if (fpsText != null) fpsText.setVisibility(on ? View.VISIBLE : View.GONE);
+            }
+        });
+        list.addView(fpsBox);
+
+        if (touchControls != null) {
+            final android.widget.CheckBox padBox = new android.widget.CheckBox(this);
+            padBox.setText("PS5 Virtual Controller");
+            padBox.setChecked(touchControls.isPadVisible());
+            padBox.setOnCheckedChangeListener(new android.widget.CompoundButton.OnCheckedChangeListener() {
+                @Override public void onCheckedChanged(android.widget.CompoundButton b, boolean on) {
+                    touchControls.setPadVisible(on);
+                }
+            });
+            list.addView(padBox);
+
+            final android.widget.CheckBox mouseBtnBox = new android.widget.CheckBox(this);
+            mouseBtnBox.setText("Mouse Click Buttons (L, R)");
+            mouseBtnBox.setChecked(touchControls.isMouseButtonsVisible());
+            mouseBtnBox.setOnCheckedChangeListener(new android.widget.CompoundButton.OnCheckedChangeListener() {
+                @Override public void onCheckedChanged(android.widget.CompoundButton b, boolean on) {
+                    touchControls.setMouseButtonsVisible(on);
+                }
+            });
+            list.addView(mouseBtnBox);
+
+            final android.widget.CheckBox touchpadBox = new android.widget.CheckBox(this);
+            touchpadBox.setText("Touchpad Mode (hover without blocking view)");
+            touchpadBox.setChecked(touchControls.isTouchpadMode());
+            touchpadBox.setOnCheckedChangeListener(new android.widget.CompoundButton.OnCheckedChangeListener() {
+                @Override public void onCheckedChanged(android.widget.CompoundButton b, boolean on) {
+                    touchControls.setTouchpadMode(on);
+                }
+            });
+            list.addView(touchpadBox);
+
+            final android.widget.CheckBox disableTouchBox = new android.widget.CheckBox(this);
+            disableTouchBox.setText("Disable screen touch when PS5 Controller is ON");
+            disableTouchBox.setChecked(touchControls.isDisableTouchWithPad());
+            disableTouchBox.setOnCheckedChangeListener(new android.widget.CompoundButton.OnCheckedChangeListener() {
+                @Override public void onCheckedChanged(android.widget.CompoundButton b, boolean on) {
+                    touchControls.setDisableTouchWithPad(on);
+                }
+            });
+            list.addView(disableTouchBox);
+
+            final android.widget.TextView sensLabel = new android.widget.TextView(this);
+            sensLabel.setPadding(0, (int)(8 * dp), 0, 0);
+            sensLabel.setText(String.format(java.util.Locale.US, "Touchpad sensitivity: %.1fx", touchControls.getTouchpadSensitivity()));
+            list.addView(sensLabel);
+            final android.widget.SeekBar sensBar = new android.widget.SeekBar(this);
+            sensBar.setMax(21); // 0.4 .. 2.5
+            sensBar.setProgress(Math.round((touchControls.getTouchpadSensitivity() - 0.4f) * 10f));
+            sensBar.setOnSeekBarChangeListener(new android.widget.SeekBar.OnSeekBarChangeListener() {
+                @Override public void onProgressChanged(android.widget.SeekBar bar, int p, boolean fromUser) {
+                    final float v = 0.4f + p * 0.1f;
+                    touchControls.setTouchpadSensitivity(v);
+                    sensLabel.setText(String.format(java.util.Locale.US, "Touchpad sensitivity: %.1fx", v));
+                }
+                @Override public void onStartTrackingTouch(android.widget.SeekBar bar) {}
+                @Override public void onStopTrackingTouch(android.widget.SeekBar bar) {}
+            });
+            list.addView(sensBar);
+
+            final android.widget.TextView opLabel = new android.widget.TextView(this);
+            opLabel.setPadding(0, (int)(8 * dp), 0, 0);
+            opLabel.setText(String.format(java.util.Locale.US, "Button opacity: %d%%", Math.round(touchControls.opacity() * 100f)));
+            list.addView(opLabel);
+            final android.widget.SeekBar opBar = new android.widget.SeekBar(this);
+            opBar.setMax(80); // 20% .. 100%
+            opBar.setProgress(Math.round((touchControls.opacity() - 0.2f) * 100f));
+            opBar.setOnSeekBarChangeListener(new android.widget.SeekBar.OnSeekBarChangeListener() {
+                @Override public void onProgressChanged(android.widget.SeekBar bar, int p, boolean fromUser) {
+                    final float v = 0.2f + p * 0.01f;
+                    touchControls.setOpacity(v);
+                    opLabel.setText(String.format(java.util.Locale.US, "Button opacity: %d%%", Math.round(v * 100f)));
+                }
+                @Override public void onStartTrackingTouch(android.widget.SeekBar bar) {}
+                @Override public void onStopTrackingTouch(android.widget.SeekBar bar) {}
+            });
+            list.addView(opBar);
+        }
+
+        final android.widget.ScrollView scroll = new android.widget.ScrollView(this);
+        scroll.addView(list);
+        new android.app.AlertDialog.Builder(this)
+            .setTitle("Quick Menu")
+            .setView(scroll)
+            .setNeutralButton("Edit Layout...", new android.content.DialogInterface.OnClickListener() {
+                @Override public void onClick(android.content.DialogInterface d, int w) {
+                    startActivity(new android.content.Intent(GameActivity.this, TouchLayoutActivity.class));
+                }
+            })
+            .setPositiveButton("Close", null)
+            .show();
     }
 
     @Override protected void onPause() {
